@@ -1,25 +1,30 @@
-use antivirus_domain::file::{FilePath, FileSize};
+use std::io::Read;
+
+use antivirus_domain::file::{FilePath, FileSize, FileType};
 
 use crate::commands::AnalyzeFileCommand;
-use crate::error::AnalysisError;
-use crate::ports::FileContentReader;
+use crate::error::{AnalysisError, FileAccessError};
+use crate::ports::{FileContentReader, FileTypeDetector, HEADER_LEN};
 
-/// Résultat de la première tranche de l'analyse (sera enrichi : format, hachages, verdict).
+/// Résultat de l'analyse (sera enrichi : hachages, verdict).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileAnalysis {
     pub path: FilePath,
     pub size: FileSize,
+    pub file_type: FileType,
 }
 
-pub struct AnalyzeFileUseCase<R: FileContentReader> {
+pub struct AnalyzeFileUseCase<R: FileContentReader, D: FileTypeDetector> {
     reader: R,
+    detector: D,
     max_file_size: FileSize,
 }
 
-impl<R: FileContentReader> AnalyzeFileUseCase<R> {
-    pub fn new(reader: R, max_file_size: FileSize) -> Self {
+impl<R: FileContentReader, D: FileTypeDetector> AnalyzeFileUseCase<R, D> {
+    pub fn new(reader: R, detector: D, max_file_size: FileSize) -> Self {
         Self {
             reader,
+            detector,
             max_file_size,
         }
     }
@@ -34,8 +39,27 @@ impl<R: FileContentReader> AnalyzeFileUseCase<R> {
                 limit: self.max_file_size,
             });
         }
-        Ok(FileAnalysis { path, size })
+
+        let mut content = opened.into_content();
+        let header = read_header(&mut content)?;
+        let file_type = self.detector.detect(&header);
+
+        Ok(FileAnalysis {
+            path,
+            size,
+            file_type,
+        })
     }
+}
+
+/// Lit au plus `HEADER_LEN` octets, jamais plus.
+fn read_header<C: Read>(content: C) -> Result<Vec<u8>, FileAccessError> {
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    content
+        .take(HEADER_LEN as u64)
+        .read_to_end(&mut header)
+        .map_err(|e| FileAccessError::Io(e.to_string()))?;
+    Ok(header)
 }
 
 #[cfg(test)]
@@ -43,11 +67,12 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Cursor;
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use antivirus_domain::file::FilePathError;
 
     use super::*;
-    use crate::error::FileAccessError;
     use crate::ports::OpenedFile;
 
     /// Faux lecteur en mémoire : aucun accès disque.
@@ -76,14 +101,37 @@ mod tests {
         }
     }
 
+    /// Détecteur qui renvoie toujours la même réponse.
+    struct StubDetector(FileType);
+
+    impl FileTypeDetector for StubDetector {
+        fn detect(&self, _header: &[u8]) -> FileType {
+            self.0
+        }
+    }
+
+    /// Détecteur qui mémorise la taille de l'en-tête reçu.
+    struct ProbeDetector(Arc<AtomicUsize>);
+
+    impl FileTypeDetector for ProbeDetector {
+        fn detect(&self, header: &[u8]) -> FileType {
+            self.0.store(header.len(), Ordering::SeqCst);
+            FileType::Unknown
+        }
+    }
+
     fn command(path: &str) -> AnalyzeFileCommand {
         AnalyzeFileCommand {
             path: PathBuf::from(path),
         }
     }
 
-    fn use_case(reader: FakeReader, limit: u64) -> AnalyzeFileUseCase<FakeReader> {
-        AnalyzeFileUseCase::new(reader, FileSize::new(limit))
+    fn use_case(reader: FakeReader, limit: u64) -> AnalyzeFileUseCase<FakeReader, StubDetector> {
+        AnalyzeFileUseCase::new(
+            reader,
+            StubDetector(FileType::Unknown),
+            FileSize::new(limit),
+        )
     }
 
     #[test]
@@ -140,5 +188,42 @@ mod tests {
     fn accepts_file_exactly_at_limit() {
         let uc = use_case(FakeReader::with("/edge", Ok(vec![0; 100])), 100);
         assert!(uc.execute(command("/edge")).is_ok());
+    }
+
+    #[test]
+    fn reports_the_type_given_by_the_detector() {
+        let uc = AnalyzeFileUseCase::new(
+            FakeReader::with("/a.bin", Ok(vec![1, 2, 3])),
+            StubDetector(FileType::Elf),
+            FileSize::new(100),
+        );
+        assert_eq!(
+            uc.execute(command("/a.bin")).unwrap().file_type,
+            FileType::Elf
+        );
+    }
+
+    #[test]
+    fn header_is_bounded_to_header_len() {
+        let seen = Arc::new(AtomicUsize::new(usize::MAX));
+        let uc = AnalyzeFileUseCase::new(
+            FakeReader::with("/big.bin", Ok(vec![0; 2000])),
+            ProbeDetector(Arc::clone(&seen)),
+            FileSize::new(10_000),
+        );
+        uc.execute(command("/big.bin")).unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), HEADER_LEN);
+    }
+
+    #[test]
+    fn empty_file_gives_empty_header() {
+        let seen = Arc::new(AtomicUsize::new(usize::MAX));
+        let uc = AnalyzeFileUseCase::new(
+            FakeReader::with("/empty", Ok(vec![])),
+            ProbeDetector(Arc::clone(&seen)),
+            FileSize::new(100),
+        );
+        uc.execute(command("/empty")).unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
     }
 }
