@@ -11,7 +11,7 @@ Statut : terminé
 - [x] Signature connue détectée (EICAR, test d'intégration et CLI).
 - [x] Absence de correspondance = « non détecté », jamais « sain » (pas de variante `Clean`, test sur la CLI).
 - [x] Erreurs gérées (chemin invalide, introuvable, lien symbolique, trop gros, base indisponible).
-- [x] Tests unitaires et d'intégration verts (70 tests).
+- [x] Tests unitaires et d'intégration verts (67 tests).
 - [x] Logs techniques (tracing, stderr, ADR-010).
 - [x] Compilation ARM64 (`cargo check --target aarch64-unknown-linux-gnu`).
 
