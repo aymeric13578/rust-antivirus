@@ -13,3 +13,6 @@ antivirus-detection.workspace = true
 antivirus-infrastructure.workspace = true
 antivirus-platform.workspace = true
 antivirus-security.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

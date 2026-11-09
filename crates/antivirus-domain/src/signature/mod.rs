@@ -1,2 +1,2 @@
-mod signature;
-pub use signature::{Signature, SignatureError};
+mod rule;
+pub use rule::{Signature, SignatureError};

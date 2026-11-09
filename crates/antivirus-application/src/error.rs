@@ -8,6 +8,7 @@ pub enum FileAccessError {
     NotFound,
     PermissionDenied,
     NotARegularFile,
+    SymbolicLink,
     Io(String),
 }
 
@@ -17,6 +18,7 @@ impl fmt::Display for FileAccessError {
             Self::NotFound => write!(f, "fichier introuvable"),
             Self::PermissionDenied => write!(f, "accès refusé"),
             Self::NotARegularFile => write!(f, "ce n'est pas un fichier régulier"),
+            Self::SymbolicLink => write!(f, "lien symbolique refusé"),
             Self::Io(msg) => write!(f, "erreur d'entrée/sortie : {msg}"),
         }
     }
