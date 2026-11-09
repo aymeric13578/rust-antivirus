@@ -91,3 +91,40 @@ impl From<SignatureRepositoryError> for AnalysisError {
         Self::Signatures(e)
     }
 }
+
+/// Échec qui empêche tout le scan (les échecs par fichier sont comptés, pas fatals).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanError {
+    InvalidPath(FilePathError),
+    Walk(FileAccessError),
+}
+
+impl fmt::Display for ScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath(e) => write!(f, "dossier invalide : {e}"),
+            Self::Walk(e) => write!(f, "parcours impossible : {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ScanError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidPath(e) => Some(e),
+            Self::Walk(e) => Some(e),
+        }
+    }
+}
+
+impl From<FilePathError> for ScanError {
+    fn from(e: FilePathError) -> Self {
+        Self::InvalidPath(e)
+    }
+}
+
+impl From<FileAccessError> for ScanError {
+    fn from(e: FileAccessError) -> Self {
+        Self::Walk(e)
+    }
+}

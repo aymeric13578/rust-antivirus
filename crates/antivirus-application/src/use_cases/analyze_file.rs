@@ -6,7 +6,7 @@ use antivirus_domain::file::{FileDigests, FilePath, FileSize, FileType};
 use crate::commands::AnalyzeFileCommand;
 use crate::error::{AnalysisError, FileAccessError};
 use crate::ports::{
-    FileContentReader, FileHasher, FileTypeDetector, HEADER_LEN, SignatureRepository,
+    FileAnalyzer, FileContentReader, FileHasher, FileTypeDetector, HEADER_LEN, SignatureRepository,
 };
 
 /// Résultat de l'analyse d'un fichier.
@@ -92,6 +92,14 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepos
             digests: hashed.digests,
             verdict,
         })
+    }
+}
+
+impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepository> FileAnalyzer
+    for AnalyzeFileUseCase<R, D, H, S>
+{
+    fn analyze(&self, command: AnalyzeFileCommand) -> Result<FileAnalysis, AnalysisError> {
+        self.execute(command)
     }
 }
 
