@@ -1,0 +1,66 @@
+use std::fmt;
+
+use antivirus_domain::file::{FilePathError, FileSize};
+
+/// Échec d'accès à un fichier, indépendant de l'OS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileAccessError {
+    NotFound,
+    PermissionDenied,
+    NotARegularFile,
+    Io(String),
+}
+
+impl fmt::Display for FileAccessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "fichier introuvable"),
+            Self::PermissionDenied => write!(f, "accès refusé"),
+            Self::NotARegularFile => write!(f, "ce n'est pas un fichier régulier"),
+            Self::Io(msg) => write!(f, "erreur d'entrée/sortie : {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for FileAccessError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnalysisError {
+    InvalidPath(FilePathError),
+    Access(FileAccessError),
+    FileTooLarge { size: FileSize, limit: FileSize },
+}
+
+impl fmt::Display for AnalysisError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath(e) => write!(f, "chemin invalide : {e}"),
+            Self::Access(e) => write!(f, "accès au fichier impossible : {e}"),
+            Self::FileTooLarge { size, limit } => {
+                write!(f, "fichier trop volumineux : {size} (limite {limit})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AnalysisError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidPath(e) => Some(e),
+            Self::Access(e) => Some(e),
+            Self::FileTooLarge { .. } => None,
+        }
+    }
+}
+
+impl From<FilePathError> for AnalysisError {
+    fn from(e: FilePathError) -> Self {
+        Self::InvalidPath(e)
+    }
+}
+
+impl From<FileAccessError> for AnalysisError {
+    fn from(e: FileAccessError) -> Self {
+        Self::Access(e)
+    }
+}

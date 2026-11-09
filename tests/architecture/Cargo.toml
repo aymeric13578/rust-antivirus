@@ -1,0 +1,13 @@
+[package]
+name = "architecture-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+cargo_metadata = "0.23.1"

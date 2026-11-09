@@ -1,0 +1,15 @@
+[package]
+name = "antivirus-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+antivirus-application.workspace = true
+antivirus-detection.workspace = true
+antivirus-infrastructure.workspace = true
+antivirus-platform.workspace = true
+antivirus-security.workspace = true
