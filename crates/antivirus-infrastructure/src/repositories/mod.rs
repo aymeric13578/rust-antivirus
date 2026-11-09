@@ -1,0 +1,2 @@
+mod in_memory_signature_repository;
+pub use in_memory_signature_repository::InMemorySignatureRepository;

@@ -1,33 +1,46 @@
 use std::io::{Cursor, Read};
 
+use antivirus_domain::detection::DetectionVerdict;
 use antivirus_domain::file::{FileDigests, FilePath, FileSize, FileType};
 
 use crate::commands::AnalyzeFileCommand;
 use crate::error::{AnalysisError, FileAccessError};
-use crate::ports::{FileContentReader, FileHasher, FileTypeDetector, HEADER_LEN};
+use crate::ports::{
+    FileContentReader, FileHasher, FileTypeDetector, HEADER_LEN, SignatureRepository,
+};
 
-/// Résultat de l'analyse (sera enrichi : verdict de détection).
+/// Résultat de l'analyse d'un fichier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileAnalysis {
     pub path: FilePath,
     pub size: FileSize,
     pub file_type: FileType,
     pub digests: FileDigests,
+    pub verdict: DetectionVerdict,
 }
 
-pub struct AnalyzeFileUseCase<R: FileContentReader, D: FileTypeDetector, H: FileHasher> {
+pub struct AnalyzeFileUseCase<
+    R: FileContentReader,
+    D: FileTypeDetector,
+    H: FileHasher,
+    S: SignatureRepository,
+> {
     reader: R,
     detector: D,
     hasher: H,
+    signatures: S,
     max_file_size: FileSize,
 }
 
-impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher> AnalyzeFileUseCase<R, D, H> {
-    pub fn new(reader: R, detector: D, hasher: H, max_file_size: FileSize) -> Self {
+impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepository>
+    AnalyzeFileUseCase<R, D, H, S>
+{
+    pub fn new(reader: R, detector: D, hasher: H, signatures: S, max_file_size: FileSize) -> Self {
         Self {
             reader,
             detector,
             hasher,
+            signatures,
             max_file_size,
         }
     }
@@ -60,11 +73,16 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher> AnalyzeFileUseCas
             });
         }
 
+        // Si la recherche échoue, l'analyse échoue : jamais de « non détecté » par défaut.
+        let found = self.signatures.find_by_hash(&hashed.digests.sha256)?;
+        let verdict = found.map_or(DetectionVerdict::NotDetected, |s| s.verdict());
+
         Ok(FileAnalysis {
             path,
             size,
             file_type,
             digests: hashed.digests,
+            verdict,
         })
     }
 }
@@ -86,9 +104,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use antivirus_domain::file::FilePathError;
+    use antivirus_domain::detection::ThreatScore;
+    use antivirus_domain::file::{FileHash, FilePathError, HashAlgorithm};
+    use antivirus_domain::signature::Signature;
 
     use super::*;
+    use crate::error::SignatureRepositoryError;
     use crate::ports::{HashedContent, OpenedFile};
 
     /// Faux lecteur en mémoire : aucun accès disque.
@@ -166,6 +187,45 @@ mod tests {
         }
     }
 
+    /// Faux dépôt : réponse fixe, et mémorise les empreintes demandées.
+    #[derive(Clone)]
+    struct StubRepo {
+        answer: Result<Option<Signature>, SignatureRepositoryError>,
+        queried: Arc<Mutex<Vec<FileHash>>>,
+    }
+
+    impl StubRepo {
+        fn with(answer: Result<Option<Signature>, SignatureRepositoryError>) -> Self {
+            Self {
+                answer,
+                queried: Arc::default(),
+            }
+        }
+
+        fn none() -> Self {
+            Self::with(Ok(None))
+        }
+    }
+
+    impl SignatureRepository for StubRepo {
+        fn find_by_hash(
+            &self,
+            hash: &FileHash,
+        ) -> Result<Option<Signature>, SignatureRepositoryError> {
+            self.queried.lock().unwrap().push(hash.clone());
+            self.answer.clone()
+        }
+    }
+
+    fn threat_signature() -> Signature {
+        Signature::new(
+            FileHash::from_digest(HashAlgorithm::Sha256, [1; 32]),
+            "Test.Threat",
+            ThreatScore::new(90).unwrap(),
+        )
+        .unwrap()
+    }
+
     fn command(path: &str) -> AnalyzeFileCommand {
         AnalyzeFileCommand {
             path: PathBuf::from(path),
@@ -175,11 +235,12 @@ mod tests {
     fn use_case(
         reader: FakeReader,
         limit: u64,
-    ) -> AnalyzeFileUseCase<FakeReader, StubDetector, RecordingHasher> {
+    ) -> AnalyzeFileUseCase<FakeReader, StubDetector, RecordingHasher, StubRepo> {
         AnalyzeFileUseCase::new(
             reader,
             StubDetector(FileType::Unknown),
             RecordingHasher::default(),
+            StubRepo::none(),
             FileSize::new(limit),
         )
     }
@@ -246,6 +307,7 @@ mod tests {
             FakeReader::with("/a.bin", Ok(vec![1, 2, 3])),
             StubDetector(FileType::Elf),
             RecordingHasher::default(),
+            StubRepo::none(),
             FileSize::new(100),
         );
         assert_eq!(
@@ -261,6 +323,7 @@ mod tests {
             FakeReader::with("/big.bin", Ok(vec![0; 2000])),
             ProbeDetector(Arc::clone(&seen)),
             RecordingHasher::default(),
+            StubRepo::none(),
             FileSize::new(10_000),
         );
         uc.execute(command("/big.bin")).unwrap();
@@ -274,6 +337,7 @@ mod tests {
             FakeReader::with("/empty", Ok(vec![])),
             ProbeDetector(Arc::clone(&seen)),
             RecordingHasher::default(),
+            StubRepo::none(),
             FileSize::new(100),
         );
         uc.execute(command("/empty")).unwrap();
@@ -288,6 +352,7 @@ mod tests {
             FakeReader::with("/f", Ok(content.clone())),
             StubDetector(FileType::Unknown),
             hasher.clone(),
+            StubRepo::none(),
             FileSize::new(10_000),
         );
         uc.execute(command("/f")).unwrap();
@@ -312,6 +377,69 @@ mod tests {
                 size: FileSize::new(101),
                 limit: FileSize::new(100)
             })
+        );
+    }
+
+    #[test]
+    fn matching_signature_gives_detected_verdict() {
+        let uc = AnalyzeFileUseCase::new(
+            FakeReader::with("/bad", Ok(vec![0; 5])),
+            StubDetector(FileType::Unknown),
+            RecordingHasher::default(),
+            StubRepo::with(Ok(Some(threat_signature()))),
+            FileSize::new(100),
+        );
+        assert_eq!(
+            uc.execute(command("/bad")).unwrap().verdict,
+            DetectionVerdict::Detected {
+                threat_name: "Test.Threat".into(),
+                score: ThreatScore::new(90).unwrap()
+            }
+        );
+    }
+
+    #[test]
+    fn no_match_gives_not_detected_not_safe() {
+        let uc = use_case(FakeReader::with("/a", Ok(vec![0; 5])), 100);
+        assert_eq!(
+            uc.execute(command("/a")).unwrap().verdict,
+            DetectionVerdict::NotDetected
+        );
+    }
+
+    #[test]
+    fn repository_failure_makes_the_analysis_fail() {
+        let uc = AnalyzeFileUseCase::new(
+            FakeReader::with("/a", Ok(vec![0; 5])),
+            StubDetector(FileType::Unknown),
+            RecordingHasher::default(),
+            StubRepo::with(Err(SignatureRepositoryError::Unavailable(
+                "base corrompue".into(),
+            ))),
+            FileSize::new(100),
+        );
+        assert_eq!(
+            uc.execute(command("/a")),
+            Err(AnalysisError::Signatures(
+                SignatureRepositoryError::Unavailable("base corrompue".into())
+            ))
+        );
+    }
+
+    #[test]
+    fn repository_is_queried_with_the_sha256() {
+        let repo = StubRepo::none();
+        let uc = AnalyzeFileUseCase::new(
+            FakeReader::with("/a", Ok(vec![0; 5])),
+            StubDetector(FileType::Unknown),
+            RecordingHasher::default(),
+            repo.clone(),
+            FileSize::new(100),
+        );
+        uc.execute(command("/a")).unwrap();
+        assert_eq!(
+            *repo.queried.lock().unwrap(),
+            vec![FileHash::from_digest(HashAlgorithm::Sha256, [1; 32])]
         );
     }
 }

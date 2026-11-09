@@ -24,11 +24,28 @@ impl fmt::Display for FileAccessError {
 
 impl std::error::Error for FileAccessError {}
 
+/// Échec de consultation des signatures (base absente, corrompue…).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureRepositoryError {
+    Unavailable(String),
+}
+
+impl fmt::Display for SignatureRepositoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(msg) => write!(f, "base de signatures indisponible : {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SignatureRepositoryError {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnalysisError {
     InvalidPath(FilePathError),
     Access(FileAccessError),
     FileTooLarge { size: FileSize, limit: FileSize },
+    Signatures(SignatureRepositoryError),
 }
 
 impl fmt::Display for AnalysisError {
@@ -39,6 +56,7 @@ impl fmt::Display for AnalysisError {
             Self::FileTooLarge { size, limit } => {
                 write!(f, "fichier trop volumineux : {size} (limite {limit})")
             }
+            Self::Signatures(e) => write!(f, "analyse incomplète : {e}"),
         }
     }
 }
@@ -48,6 +66,7 @@ impl std::error::Error for AnalysisError {
         match self {
             Self::InvalidPath(e) => Some(e),
             Self::Access(e) => Some(e),
+            Self::Signatures(e) => Some(e),
             Self::FileTooLarge { .. } => None,
         }
     }
@@ -62,5 +81,11 @@ impl From<FilePathError> for AnalysisError {
 impl From<FileAccessError> for AnalysisError {
     fn from(e: FileAccessError) -> Self {
         Self::Access(e)
+    }
+}
+
+impl From<SignatureRepositoryError> for AnalysisError {
+    fn from(e: SignatureRepositoryError) -> Self {
+        Self::Signatures(e)
     }
 }

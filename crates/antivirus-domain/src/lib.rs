@@ -2,3 +2,4 @@
 pub mod detection;
 pub mod file;
 pub mod scanning;
+pub mod signature;
