@@ -35,7 +35,7 @@ impl FileContentReader for LinuxFileReader {
     }
 }
 
-fn map_open_error(e: io::Error) -> FileAccessError {
+pub(super) fn map_open_error(e: io::Error) -> FileAccessError {
     if e.raw_os_error() == Some(libc::ELOOP) {
         return FileAccessError::SymbolicLink;
     }

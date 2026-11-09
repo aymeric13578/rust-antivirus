@@ -3,4 +3,4 @@
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::LinuxFileReader;
+pub use linux::{LinuxDirectoryWalker, LinuxFileReader};

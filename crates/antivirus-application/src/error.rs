@@ -9,6 +9,7 @@ pub enum FileAccessError {
     PermissionDenied,
     NotARegularFile,
     SymbolicLink,
+    NotADirectory,
     Io(String),
 }
 
@@ -19,6 +20,7 @@ impl fmt::Display for FileAccessError {
             Self::PermissionDenied => write!(f, "accès refusé"),
             Self::NotARegularFile => write!(f, "ce n'est pas un fichier régulier"),
             Self::SymbolicLink => write!(f, "lien symbolique refusé"),
+            Self::NotADirectory => write!(f, "ce n'est pas un dossier"),
             Self::Io(msg) => write!(f, "erreur d'entrée/sortie : {msg}"),
         }
     }

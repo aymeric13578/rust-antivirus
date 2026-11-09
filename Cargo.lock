@@ -24,6 +24,7 @@ name = "antivirus-cli"
 version = "0.1.0"
 dependencies = [
  "antivirus-core",
+ "tracing",
  "tracing-subscriber",
 ]
 

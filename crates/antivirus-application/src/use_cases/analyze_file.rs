@@ -82,7 +82,7 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepos
             DetectionVerdict::Detected { threat_name, score } => {
                 tracing::warn!(%path, threat = %threat_name, score = score.value(), "menace détectée");
             }
-            DetectionVerdict::NotDetected => tracing::info!(%path, "aucune détection"),
+            DetectionVerdict::NotDetected => tracing::debug!(%path, "aucune détection"),
         }
 
         Ok(FileAnalysis {
