@@ -47,6 +47,7 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepos
 
     pub fn execute(&self, command: AnalyzeFileCommand) -> Result<FileAnalysis, AnalysisError> {
         let path = FilePath::new(command.path)?;
+        tracing::debug!(%path, "analyse demandée");
         let opened = self.reader.open(&path)?;
         let size = opened.size();
         if size > self.max_file_size {
@@ -59,6 +60,7 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepos
         let mut content = opened.into_content();
         let header = read_header(&mut content)?;
         let file_type = self.detector.detect(&header);
+        tracing::debug!(%path, size = size.bytes(), file_type = file_type.name(), "format identifié");
 
         // En-tête déjà lu + reste du flux : le fichier n'est ouvert qu'une fois.
         // Lecture bornée à limite + 1 : un fichier qui grossit pendant la lecture est détecté.
@@ -76,6 +78,12 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepos
         // Si la recherche échoue, l'analyse échoue : jamais de « non détecté » par défaut.
         let found = self.signatures.find_by_hash(&hashed.digests.sha256)?;
         let verdict = found.map_or(DetectionVerdict::NotDetected, |s| s.verdict());
+        match &verdict {
+            DetectionVerdict::Detected { threat_name, score } => {
+                tracing::warn!(%path, threat = %threat_name, score = score.value(), "menace détectée");
+            }
+            DetectionVerdict::NotDetected => tracing::info!(%path, "aucune détection"),
+        }
 
         Ok(FileAnalysis {
             path,

@@ -9,3 +9,4 @@ workspace = true
 
 [dependencies]
 antivirus-domain = { path = "../antivirus-domain" }
+tracing = "0.1.44"
