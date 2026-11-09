@@ -80,6 +80,16 @@ impl FileHash {
         Self::from_bytes(algorithm, &bytes)
     }
 
+    /// Construit une empreinte à partir d'un condensat de 32 octets
+    /// (valide pour tous les algorithmes actuels).
+    pub fn from_digest(algorithm: HashAlgorithm, digest: [u8; 32]) -> Self {
+        debug_assert_eq!(algorithm.digest_len(), 32);
+        Self {
+            algorithm,
+            digest: Box::from(digest),
+        }
+    }
+
     pub const fn algorithm(&self) -> HashAlgorithm {
         self.algorithm
     }

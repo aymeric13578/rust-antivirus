@@ -1,30 +1,33 @@
-use std::io::Read;
+use std::io::{Cursor, Read};
 
-use antivirus_domain::file::{FilePath, FileSize, FileType};
+use antivirus_domain::file::{FileDigests, FilePath, FileSize, FileType};
 
 use crate::commands::AnalyzeFileCommand;
 use crate::error::{AnalysisError, FileAccessError};
-use crate::ports::{FileContentReader, FileTypeDetector, HEADER_LEN};
+use crate::ports::{FileContentReader, FileHasher, FileTypeDetector, HEADER_LEN};
 
-/// Résultat de l'analyse (sera enrichi : hachages, verdict).
+/// Résultat de l'analyse (sera enrichi : verdict de détection).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileAnalysis {
     pub path: FilePath,
     pub size: FileSize,
     pub file_type: FileType,
+    pub digests: FileDigests,
 }
 
-pub struct AnalyzeFileUseCase<R: FileContentReader, D: FileTypeDetector> {
+pub struct AnalyzeFileUseCase<R: FileContentReader, D: FileTypeDetector, H: FileHasher> {
     reader: R,
     detector: D,
+    hasher: H,
     max_file_size: FileSize,
 }
 
-impl<R: FileContentReader, D: FileTypeDetector> AnalyzeFileUseCase<R, D> {
-    pub fn new(reader: R, detector: D, max_file_size: FileSize) -> Self {
+impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher> AnalyzeFileUseCase<R, D, H> {
+    pub fn new(reader: R, detector: D, hasher: H, max_file_size: FileSize) -> Self {
         Self {
             reader,
             detector,
+            hasher,
             max_file_size,
         }
     }
@@ -44,10 +47,24 @@ impl<R: FileContentReader, D: FileTypeDetector> AnalyzeFileUseCase<R, D> {
         let header = read_header(&mut content)?;
         let file_type = self.detector.detect(&header);
 
+        // En-tête déjà lu + reste du flux : le fichier n'est ouvert qu'une fois.
+        // Lecture bornée à limite + 1 : un fichier qui grossit pendant la lecture est détecté.
+        let read_limit = self.max_file_size.bytes().saturating_add(1);
+        let mut stream = Cursor::new(header).chain(content).take(read_limit);
+        let hashed = self.hasher.hash(&mut stream)?;
+
+        if hashed.bytes_read > self.max_file_size.bytes() {
+            return Err(AnalysisError::FileTooLarge {
+                size: FileSize::new(hashed.bytes_read),
+                limit: self.max_file_size,
+            });
+        }
+
         Ok(FileAnalysis {
             path,
             size,
             file_type,
+            digests: hashed.digests,
         })
     }
 }
@@ -65,26 +82,33 @@ fn read_header<C: Read>(content: C) -> Result<Vec<u8>, FileAccessError> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::io::Cursor;
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use antivirus_domain::file::FilePathError;
 
     use super::*;
-    use crate::ports::OpenedFile;
+    use crate::ports::{HashedContent, OpenedFile};
 
     /// Faux lecteur en mémoire : aucun accès disque.
     struct FakeReader {
         files: HashMap<PathBuf, Result<Vec<u8>, FileAccessError>>,
+        /// Si présent, annonce cette taille au lieu de la vraie (simule un fichier qui change).
+        declared_size: Option<u64>,
     }
 
     impl FakeReader {
         fn with(path: &str, entry: Result<Vec<u8>, FileAccessError>) -> Self {
             Self {
                 files: HashMap::from([(PathBuf::from(path), entry)]),
+                declared_size: None,
             }
+        }
+
+        fn lying_about_size(mut self, declared: u64) -> Self {
+            self.declared_size = Some(declared);
+            self
         }
     }
 
@@ -93,15 +117,17 @@ mod tests {
             match self.files.get(path.as_path()) {
                 None => Err(FileAccessError::NotFound),
                 Some(Err(e)) => Err(e.clone()),
-                Some(Ok(bytes)) => Ok(OpenedFile::new(
-                    FileSize::new(bytes.len() as u64),
-                    Box::new(Cursor::new(bytes.clone())),
-                )),
+                Some(Ok(bytes)) => {
+                    let size = self.declared_size.unwrap_or(bytes.len() as u64);
+                    Ok(OpenedFile::new(
+                        FileSize::new(size),
+                        Box::new(Cursor::new(bytes.clone())),
+                    ))
+                }
             }
         }
     }
 
-    /// Détecteur qui renvoie toujours la même réponse.
     struct StubDetector(FileType);
 
     impl FileTypeDetector for StubDetector {
@@ -110,7 +136,6 @@ mod tests {
         }
     }
 
-    /// Détecteur qui mémorise la taille de l'en-tête reçu.
     struct ProbeDetector(Arc<AtomicUsize>);
 
     impl FileTypeDetector for ProbeDetector {
@@ -120,16 +145,41 @@ mod tests {
         }
     }
 
+    /// Hasher factice : lit tout le flux, mémorise les octets vus, renvoie des empreintes fixes.
+    #[derive(Clone, Default)]
+    struct RecordingHasher {
+        seen: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl FileHasher for RecordingHasher {
+        fn hash(&self, content: &mut dyn Read) -> Result<HashedContent, FileAccessError> {
+            let mut buf = Vec::new();
+            content
+                .read_to_end(&mut buf)
+                .map_err(|e| FileAccessError::Io(e.to_string()))?;
+            let bytes_read = buf.len() as u64;
+            *self.seen.lock().unwrap() = buf;
+            Ok(HashedContent {
+                digests: FileDigests::from_raw([1; 32], [2; 32]),
+                bytes_read,
+            })
+        }
+    }
+
     fn command(path: &str) -> AnalyzeFileCommand {
         AnalyzeFileCommand {
             path: PathBuf::from(path),
         }
     }
 
-    fn use_case(reader: FakeReader, limit: u64) -> AnalyzeFileUseCase<FakeReader, StubDetector> {
+    fn use_case(
+        reader: FakeReader,
+        limit: u64,
+    ) -> AnalyzeFileUseCase<FakeReader, StubDetector, RecordingHasher> {
         AnalyzeFileUseCase::new(
             reader,
             StubDetector(FileType::Unknown),
+            RecordingHasher::default(),
             FileSize::new(limit),
         )
     }
@@ -195,6 +245,7 @@ mod tests {
         let uc = AnalyzeFileUseCase::new(
             FakeReader::with("/a.bin", Ok(vec![1, 2, 3])),
             StubDetector(FileType::Elf),
+            RecordingHasher::default(),
             FileSize::new(100),
         );
         assert_eq!(
@@ -209,6 +260,7 @@ mod tests {
         let uc = AnalyzeFileUseCase::new(
             FakeReader::with("/big.bin", Ok(vec![0; 2000])),
             ProbeDetector(Arc::clone(&seen)),
+            RecordingHasher::default(),
             FileSize::new(10_000),
         );
         uc.execute(command("/big.bin")).unwrap();
@@ -221,9 +273,45 @@ mod tests {
         let uc = AnalyzeFileUseCase::new(
             FakeReader::with("/empty", Ok(vec![])),
             ProbeDetector(Arc::clone(&seen)),
+            RecordingHasher::default(),
             FileSize::new(100),
         );
         uc.execute(command("/empty")).unwrap();
         assert_eq!(seen.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn hasher_sees_the_whole_file_including_the_header() {
+        let content: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        let hasher = RecordingHasher::default();
+        let uc = AnalyzeFileUseCase::new(
+            FakeReader::with("/f", Ok(content.clone())),
+            StubDetector(FileType::Unknown),
+            hasher.clone(),
+            FileSize::new(10_000),
+        );
+        uc.execute(command("/f")).unwrap();
+        assert_eq!(*hasher.seen.lock().unwrap(), content);
+    }
+
+    #[test]
+    fn returns_the_digests_given_by_the_hasher() {
+        let uc = use_case(FakeReader::with("/a", Ok(vec![0; 5])), 100);
+        let result = uc.execute(command("/a")).unwrap();
+        assert_eq!(result.digests, FileDigests::from_raw([1; 32], [2; 32]));
+    }
+
+    #[test]
+    fn file_growing_during_read_is_rejected() {
+        // Le descripteur annonce 10 octets, mais le contenu en contient 200 (limite : 100).
+        let reader = FakeReader::with("/grow", Ok(vec![0; 200])).lying_about_size(10);
+        let uc = use_case(reader, 100);
+        assert_eq!(
+            uc.execute(command("/grow")),
+            Err(AnalysisError::FileTooLarge {
+                size: FileSize::new(101),
+                limit: FileSize::new(100)
+            })
+        );
     }
 }

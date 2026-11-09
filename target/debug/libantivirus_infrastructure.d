@@ -1,1 +1,0 @@
-/home/aymeric/rust-antivirus/target/debug/libantivirus_infrastructure.rlib: /home/aymeric/rust-antivirus/crates/antivirus-application/src/lib.rs /home/aymeric/rust-antivirus/crates/antivirus-domain/src/lib.rs /home/aymeric/rust-antivirus/crates/antivirus-infrastructure/src/lib.rs
