@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -6,11 +7,50 @@ use antivirus_core::application::commands::{AnalyzeFileCommand, ScanDirectoryCom
 use antivirus_core::application::domain::detection::{DetectionVerdict, ThreatScore};
 use antivirus_core::application::domain::file::FilePath;
 use antivirus_core::application::domain::scanning::{ScanCounters, ScanEvent};
-use antivirus_core::application::ports::EventPublisher;
+use antivirus_core::application::error::SignatureRepositoryError;
+use antivirus_core::application::ports::{EventPublisher, SignatureRepository};
 use antivirus_core::application::use_cases::{FileAnalysis, ScanReport};
-use antivirus_core::{default_analyzer, default_scanner, new_scan_id};
+use antivirus_core::{
+    analyzer_with, builtin_repository, init_signature_database, new_scan_id,
+    open_signature_database, scanner_with,
+};
 
-const USAGE: &str = "usage : antivirus-cli analyze <fichier> | scan <dossier>";
+const USAGE: &str = "usage : antivirus-cli analyze [--db <base>] <fichier>\n\
+                     \x20       antivirus-cli scan [--db <base>] <dossier>\n\
+                     \x20       antivirus-cli init-db <base>";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Cli {
+    Analyze { db: Option<PathBuf>, path: PathBuf },
+    Scan { db: Option<PathBuf>, root: PathBuf },
+    InitDb { path: PathBuf },
+}
+
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Cli> {
+    let mut args = args.into_iter();
+    let command = args.next()?;
+    let mut db = None;
+    let mut target = None;
+    while let Some(arg) = args.next() {
+        if arg == "--db" {
+            if db.is_some() {
+                return None;
+            }
+            db = Some(PathBuf::from(args.next()?));
+        } else if target.is_none() {
+            target = Some(PathBuf::from(arg));
+        } else {
+            return None;
+        }
+    }
+    let target = target?;
+    match command.to_str()? {
+        "analyze" => Some(Cli::Analyze { db, path: target }),
+        "scan" => Some(Cli::Scan { db, root: target }),
+        "init-db" if db.is_none() => Some(Cli::InitDb { path: target }),
+        _ => None,
+    }
+}
 
 fn main() -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -20,23 +60,38 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let mut args = std::env::args_os().skip(1);
-    let (Some(command), Some(target), None) = (args.next(), args.next(), args.next()) else {
+    let Some(cli) = parse_args(std::env::args_os().skip(1)) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    match command.to_str() {
-        Some("analyze") => analyze(target.into()),
-        Some("scan") => scan(target.into()),
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
-        }
+    match cli {
+        Cli::Analyze { db, path } => analyze(db, path),
+        Cli::Scan { db, root } => scan(db, root),
+        Cli::InitDb { path } => init_db(path),
     }
 }
 
-fn analyze(path: PathBuf) -> ExitCode {
-    match default_analyzer().execute(AnalyzeFileCommand { path }) {
+fn repository(
+    db: Option<PathBuf>,
+) -> Result<Box<dyn SignatureRepository>, SignatureRepositoryError> {
+    if let Some(path) = db {
+        return open_signature_database(&path);
+    }
+    tracing::warn!(
+        "aucune base de signatures indiquée (--db) : seule la signature de test EICAR est active"
+    );
+    Ok(builtin_repository())
+}
+
+fn analyze(db: Option<PathBuf>, path: PathBuf) -> ExitCode {
+    let signatures = match repository(db) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match analyzer_with(signatures).execute(AnalyzeFileCommand { path }) {
         Ok(analysis) => {
             println!("{}", render(&analysis));
             if analysis.verdict.is_detected() {
@@ -52,9 +107,16 @@ fn analyze(path: PathBuf) -> ExitCode {
     }
 }
 
-fn scan(root: PathBuf) -> ExitCode {
+fn scan(db: Option<PathBuf>, root: PathBuf) -> ExitCode {
+    let signatures = match repository(db) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            return ExitCode::from(2);
+        }
+    };
     let publisher = CliPublisher::default();
-    let scanner = default_scanner(publisher.clone());
+    let scanner = scanner_with(signatures, publisher.clone());
     match scanner.execute(ScanDirectoryCommand {
         scan_id: new_scan_id(),
         root,
@@ -62,6 +124,19 @@ fn scan(root: PathBuf) -> ExitCode {
         Ok(report) => {
             println!("{}", render_scan(&report, &publisher.take_threats()));
             ExitCode::from(exit_status(report.scan.counters()))
+        }
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn init_db(path: PathBuf) -> ExitCode {
+    match init_signature_database(&path) {
+        Ok(n) => {
+            println!("{n} signature(s) écrite(s) dans {}", path.display());
+            ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("erreur : {e}");
@@ -122,10 +197,19 @@ impl EventPublisher for CliPublisher {
                     score,
                 }),
             ScanEvent::FileFailed { path, reason, .. } => {
-                tracing::warn!(%path, %reason, "fichier non analysé");
+                tracing::warn!(%path, %reason, "élément non analysé");
             }
             ScanEvent::ScanCompleted { scan_id, counters } => {
-                tracing::info!(%scan_id, analyzed = counters.analyzed, detected = counters.detected, failed = counters.failed, "scan terminé");
+                tracing::info!(
+                    %scan_id,
+                    analyzed = counters.analyzed,
+                    detected = counters.detected,
+                    failed = counters.failed,
+                    "scan terminé"
+                );
+            }
+            ScanEvent::ScanFailed { scan_id, reason } => {
+                tracing::error!(%scan_id, %reason, "scan échoué");
             }
         }
     }
@@ -156,10 +240,10 @@ fn render(a: &FileAnalysis) -> String {
 fn render_scan(report: &ScanReport, threats: &[Threat]) -> String {
     let c = report.scan.counters();
     let mut lines = vec![
-        format!("Dossier           : {}", report.scan.root()),
-        format!("Fichiers analysés : {}", c.analyzed),
-        format!("Détections        : {}", c.detected),
-        format!("Non analysés      : {}", c.failed),
+        format!("Dossier               : {}", report.scan.root()),
+        format!("Fichiers analysés     : {}", c.analyzed),
+        format!("Détections            : {}", c.detected),
+        format!("Éléments non analysés : {}", c.failed),
     ];
     for t in threats {
         lines.push(format!(
@@ -227,6 +311,10 @@ mod tests {
         }
     }
 
+    fn parse(v: &[&str]) -> Option<Cli> {
+        parse_args(v.iter().map(|s| OsString::from(*s)))
+    }
+
     #[test]
     fn not_detected_never_claims_the_file_is_safe() {
         let text = render(&analysis(DetectionVerdict::NotDetected));
@@ -246,6 +334,7 @@ mod tests {
     fn incomplete_scan_is_flagged() {
         let text = render_scan(&report(3, 1, 1), &[]);
         assert!(text.contains("incomplète"));
+        assert!(text.contains("Éléments non analysés"));
         assert!(!text.contains("ne garantit pas"));
     }
 
@@ -266,5 +355,56 @@ mod tests {
         assert_eq!(exit_status(c(0, 2)), 3);
         assert_eq!(exit_status(c(1, 0)), 1);
         assert_eq!(exit_status(c(1, 5)), 1);
+    }
+
+    #[test]
+    fn parses_simple_commands() {
+        assert_eq!(
+            parse(&["analyze", "/f"]),
+            Some(Cli::Analyze {
+                db: None,
+                path: PathBuf::from("/f")
+            })
+        );
+        assert_eq!(
+            parse(&["init-db", "/s.db"]),
+            Some(Cli::InitDb {
+                path: PathBuf::from("/s.db")
+            })
+        );
+    }
+
+    #[test]
+    fn db_option_is_accepted_before_or_after_the_target() {
+        let expected = Some(Cli::Scan {
+            db: Some(PathBuf::from("/s.db")),
+            root: PathBuf::from("/d"),
+        });
+        assert_eq!(parse(&["scan", "--db", "/s.db", "/d"]), expected);
+        assert_eq!(parse(&["scan", "/d", "--db", "/s.db"]), expected);
+    }
+
+    #[test]
+    fn rejects_missing_target() {
+        assert_eq!(parse(&["scan"]), None);
+        assert_eq!(parse(&["scan", "--db", "/s.db"]), None);
+    }
+
+    #[test]
+    fn rejects_unknown_command_and_extra_arguments() {
+        assert_eq!(parse(&["delete", "/f"]), None);
+        assert_eq!(parse(&["scan", "/a", "/b"]), None);
+        assert_eq!(parse(&[]), None);
+    }
+
+    #[test]
+    fn rejects_duplicate_or_dangling_db_option() {
+        assert_eq!(parse(&["scan", "--db", "/a", "--db", "/b", "/d"]), None);
+        assert_eq!(parse(&["scan", "/d", "--db"]), None);
+    }
+
+    #[test]
+    fn init_db_does_not_take_a_db_option() {
+        assert_eq!(parse(&["init-db", "--db", "/a", "/b"]), None);
     }
 }

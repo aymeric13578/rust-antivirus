@@ -48,12 +48,19 @@ impl<W: DirectoryWalker, A: FileAnalyzer, P: EventPublisher> ScanDirectoryUseCas
             root: root.clone(),
         });
 
-        self.walker.walk(&root, &mut |item| match item {
+        let walked = self.walker.walk(&root, &mut |item| match item {
             WalkItem::File(path) => self.analyze_one(&mut scan, &mut failures, path),
             WalkItem::Unreadable { path, error } => {
                 self.fail(&mut scan, &mut failures, path, error.to_string());
             }
-        })?;
+        });
+        if let Err(e) = walked {
+            self.publisher.publish(ScanEvent::ScanFailed {
+                scan_id: id,
+                reason: e.to_string(),
+            });
+            return Err(e.into());
+        }
 
         let completed = scan.complete();
         self.publisher.publish(ScanEvent::ScanCompleted {
@@ -357,6 +364,26 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ScanEvent::ScanCompleted { .. }))
         );
+    }
+
+    #[test]
+    fn unusable_root_publishes_scan_failed_after_started() {
+        let recorder = Recorder::default();
+        let uc = ScanDirectoryUseCase::new(
+            FakeWalker {
+                items: vec![],
+                root_error: Some(FileAccessError::NotFound),
+            },
+            FakeAnalyzer {
+                results: HashMap::new(),
+            },
+            recorder.clone(),
+        );
+        let _ = uc.execute(command());
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], ScanEvent::ScanStarted { .. }));
+        assert!(matches!(events[1], ScanEvent::ScanFailed { .. }));
     }
 
     #[test]

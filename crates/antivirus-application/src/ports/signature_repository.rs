@@ -11,3 +11,10 @@ use crate::error::SignatureRepositoryError;
 pub trait SignatureRepository: Send + Sync {
     fn find_by_hash(&self, hash: &FileHash) -> Result<Option<Signature>, SignatureRepositoryError>;
 }
+
+/// Permet de choisir l'implémentation à l'exécution (mémoire, SQLite…).
+impl SignatureRepository for Box<dyn SignatureRepository> {
+    fn find_by_hash(&self, hash: &FileHash) -> Result<Option<Signature>, SignatureRepositoryError> {
+        (**self).find_by_hash(hash)
+    }
+}

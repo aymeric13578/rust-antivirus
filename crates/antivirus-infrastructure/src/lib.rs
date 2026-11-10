@@ -1,6 +1,6 @@
-//! Adaptateurs techniques : hachage, dépôts de signatures, (plus tard) SQLite et système de fichiers.
+//! Adaptateurs techniques : hachage, dépôts de signatures (mémoire, SQLite).
 mod hashing;
 mod repositories;
 
 pub use hashing::StreamingHasher;
-pub use repositories::InMemorySignatureRepository;
+pub use repositories::{InMemorySignatureRepository, SqliteSignatureRepository};

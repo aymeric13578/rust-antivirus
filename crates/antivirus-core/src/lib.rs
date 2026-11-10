@@ -2,16 +2,20 @@
 //! Les applications (cli, desktop) ne dépendent que de cette crate.
 pub use antivirus_application as application;
 
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use antivirus_application::domain::detection::ThreatScore;
 use antivirus_application::domain::file::{FileHash, FileSize, HashAlgorithm};
 use antivirus_application::domain::scanning::ScanId;
 use antivirus_application::domain::signature::Signature;
-use antivirus_application::ports::EventPublisher;
+use antivirus_application::error::SignatureRepositoryError;
+use antivirus_application::ports::{EventPublisher, SignatureRepository};
 use antivirus_application::use_cases::{AnalyzeFileUseCase, ScanDirectoryUseCase};
 use antivirus_detection::MagicBytesDetector;
-use antivirus_infrastructure::{InMemorySignatureRepository, StreamingHasher};
+use antivirus_infrastructure::{
+    InMemorySignatureRepository, SqliteSignatureRepository, StreamingHasher,
+};
 use antivirus_platform::{LinuxDirectoryWalker, LinuxFileReader};
 
 /// Taille maximale analysée par défaut : 256 Mio.
@@ -24,10 +28,10 @@ pub type DefaultAnalyzer = AnalyzeFileUseCase<
     LinuxFileReader,
     MagicBytesDetector,
     StreamingHasher,
-    InMemorySignatureRepository,
+    Box<dyn SignatureRepository>,
 >;
 
-/// Signatures de test embarquées pour le premier jalon.
+/// Signatures de test embarquées.
 fn builtin_signatures() -> Vec<Signature> {
     let hash =
         FileHash::from_hex(HashAlgorithm::Sha256, EICAR_SHA256).expect("constante EICAR valide");
@@ -35,20 +39,48 @@ fn builtin_signatures() -> Vec<Signature> {
     vec![Signature::new(hash, "Test.EICAR", score).expect("signature valide")]
 }
 
-pub fn default_analyzer() -> DefaultAnalyzer {
+/// Dépôt en mémoire : seulement la signature de test EICAR.
+pub fn builtin_repository() -> Box<dyn SignatureRepository> {
+    Box::new(InMemorySignatureRepository::new(builtin_signatures()))
+}
+
+/// Ouvre une base de signatures SQLite en lecture seule.
+pub fn open_signature_database(
+    path: &Path,
+) -> Result<Box<dyn SignatureRepository>, SignatureRepositoryError> {
+    Ok(Box::new(SqliteSignatureRepository::open(path)?))
+}
+
+/// Crée (ou met à jour) une base SQLite contenant les signatures intégrées.
+pub fn init_signature_database(path: &Path) -> Result<usize, SignatureRepositoryError> {
+    SqliteSignatureRepository::import(path, builtin_signatures())
+}
+
+pub fn analyzer_with(signatures: Box<dyn SignatureRepository>) -> DefaultAnalyzer {
     AnalyzeFileUseCase::new(
         LinuxFileReader,
         MagicBytesDetector,
         StreamingHasher,
-        InMemorySignatureRepository::new(builtin_signatures()),
+        signatures,
         FileSize::new(DEFAULT_MAX_FILE_SIZE),
     )
+}
+
+pub fn default_analyzer() -> DefaultAnalyzer {
+    analyzer_with(builtin_repository())
+}
+
+pub fn scanner_with<P: EventPublisher>(
+    signatures: Box<dyn SignatureRepository>,
+    publisher: P,
+) -> ScanDirectoryUseCase<LinuxDirectoryWalker, DefaultAnalyzer, P> {
+    ScanDirectoryUseCase::new(LinuxDirectoryWalker, analyzer_with(signatures), publisher)
 }
 
 pub fn default_scanner<P: EventPublisher>(
     publisher: P,
 ) -> ScanDirectoryUseCase<LinuxDirectoryWalker, DefaultAnalyzer, P> {
-    ScanDirectoryUseCase::new(LinuxDirectoryWalker, default_analyzer(), publisher)
+    scanner_with(builtin_repository(), publisher)
 }
 
 /// Identifiant de scan : horloge (ns) et PID. Unique en pratique, PAS un secret.
