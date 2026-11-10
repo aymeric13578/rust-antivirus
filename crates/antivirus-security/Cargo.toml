@@ -10,3 +10,4 @@ workspace = true
 [dependencies]
 antivirus-domain.workspace = true
 antivirus-application.workspace = true
+ed25519-dalek = "3.0.0"
