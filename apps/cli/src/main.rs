@@ -81,6 +81,9 @@ fn repository(
     db: Option<PathBuf>,
 ) -> Result<Box<dyn SignatureRepository>, SignatureRepositoryError> {
     if let Some(path) = db {
+        if let Some(warning) = antivirus_core::write_exposure(&path) {
+            tracing::warn!(base = %path.display(), "{warning}");
+        }
         return open_signature_database(&path);
     }
     tracing::warn!(

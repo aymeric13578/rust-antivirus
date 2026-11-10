@@ -9,6 +9,8 @@ use antivirus_domain::file::FileHash;
 use antivirus_domain::signature::Signature;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
+use super::database_permissions::create_private_if_missing;
+
 /// Version du schéma, stockée dans `PRAGMA user_version` (voir ADR-012).
 const SCHEMA_VERSION: i32 = 1;
 
@@ -68,6 +70,7 @@ impl SqliteSignatureRepository {
         path: &Path,
         signatures: impl IntoIterator<Item = Signature>,
     ) -> Result<usize, SignatureRepositoryError> {
+        create_private_if_missing(path)?;
         let mut conn = Connection::open(path).map_err(unavailable)?;
 
         let version = user_version(&conn)?;

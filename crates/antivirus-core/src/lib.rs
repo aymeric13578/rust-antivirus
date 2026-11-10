@@ -93,3 +93,4 @@ pub fn new_scan_id() -> ScanId {
         .map_or(0, |d| d.as_nanos());
     ScanId::from_u128((nanos << 32) | u128::from(std::process::id()))
 }
+pub use antivirus_infrastructure::write_exposure;
