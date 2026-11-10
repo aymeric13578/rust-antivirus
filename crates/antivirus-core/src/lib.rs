@@ -1,6 +1,9 @@
 //! Composition root : assemble les implémentations concrètes (voir ADR-008).
 //! Les applications (cli, desktop) ne dépendent que de cette crate.
 pub use antivirus_application as application;
+pub use antivirus_infrastructure::{
+    ImportError, ImportReport, RejectedLine, import_signature_file,
+};
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};

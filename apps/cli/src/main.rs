@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -11,43 +11,48 @@ use antivirus_core::application::error::SignatureRepositoryError;
 use antivirus_core::application::ports::{EventPublisher, SignatureRepository};
 use antivirus_core::application::use_cases::{FileAnalysis, ScanReport};
 use antivirus_core::{
-    analyzer_with, builtin_repository, init_signature_database, new_scan_id,
-    open_signature_database, scanner_with,
+    ImportReport, analyzer_with, builtin_repository, import_signature_file,
+    init_signature_database, new_scan_id, open_signature_database, scanner_with,
 };
 
 const USAGE: &str = "usage : antivirus-cli analyze [--db <base>] <fichier>\n\
                      \x20       antivirus-cli scan [--db <base>] <dossier>\n\
-                     \x20       antivirus-cli init-db <base>";
+                     \x20       antivirus-cli init-db <base>\n\
+                     \x20       antivirus-cli import-db <base> <fichier-de-signatures>";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
     Analyze { db: Option<PathBuf>, path: PathBuf },
     Scan { db: Option<PathBuf>, root: PathBuf },
     InitDb { path: PathBuf },
+    ImportDb { database: PathBuf, list: PathBuf },
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Cli> {
     let mut args = args.into_iter();
     let command = args.next()?;
     let mut db = None;
-    let mut target = None;
+    let mut positionals: Vec<PathBuf> = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--db" {
             if db.is_some() {
                 return None;
             }
             db = Some(PathBuf::from(args.next()?));
-        } else if target.is_none() {
-            target = Some(PathBuf::from(arg));
+        } else if positionals.len() < 2 {
+            positionals.push(PathBuf::from(arg));
         } else {
             return None;
         }
     }
-    let target = target?;
-    match command.to_str()? {
-        "analyze" => Some(Cli::Analyze { db, path: target }),
-        "scan" => Some(Cli::Scan { db, root: target }),
-        "init-db" if db.is_none() => Some(Cli::InitDb { path: target }),
+    let mut positionals = positionals.into_iter();
+    match (command.to_str()?, positionals.next(), positionals.next()) {
+        ("analyze", Some(path), None) => Some(Cli::Analyze { db, path }),
+        ("scan", Some(root), None) => Some(Cli::Scan { db, root }),
+        ("init-db", Some(path), None) if db.is_none() => Some(Cli::InitDb { path }),
+        ("import-db", Some(database), Some(list)) if db.is_none() => {
+            Some(Cli::ImportDb { database, list })
+        }
         _ => None,
     }
 }
@@ -68,6 +73,7 @@ fn main() -> ExitCode {
         Cli::Analyze { db, path } => analyze(db, path),
         Cli::Scan { db, root } => scan(db, root),
         Cli::InitDb { path } => init_db(path),
+        Cli::ImportDb { database, list } => import_db(&database, &list),
     }
 }
 
@@ -145,6 +151,19 @@ fn init_db(path: PathBuf) -> ExitCode {
     }
 }
 
+fn import_db(database: &Path, list: &Path) -> ExitCode {
+    match import_signature_file(database, list) {
+        Ok(report) => {
+            println!("{}", render_import(&report, database));
+            ExitCode::from(import_exit_status(&report))
+        }
+        Err(e) => {
+            eprintln!("erreur : {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 /// 1 : menace ; 3 : aucune détection mais analyse incomplète ; 0 : aucune détection.
 fn exit_status(counters: ScanCounters) -> u8 {
     if counters.detected > 0 {
@@ -154,6 +173,11 @@ fn exit_status(counters: ScanCounters) -> u8 {
     } else {
         0
     }
+}
+
+/// 3 : import partiel (des lignes ont été rejetées) ; 0 : tout accepté.
+fn import_exit_status(report: &ImportReport) -> u8 {
+    if report.rejected_count > 0 { 3 } else { 0 }
 }
 
 struct Threat {
@@ -273,8 +297,37 @@ fn render_scan(report: &ScanReport, threats: &[Threat]) -> String {
     lines.join("\n")
 }
 
+fn render_import(report: &ImportReport, database: &Path) -> String {
+    let mut lines = vec![
+        format!("Base             : {}", database.display()),
+        format!("Lignes importées : {}", report.imported),
+        format!("Lignes rejetées  : {}", report.rejected_count),
+    ];
+    for r in &report.rejected {
+        lines.push(format!("  ligne {} : {}", r.line, r.reason));
+    }
+    let hidden = report
+        .rejected_count
+        .saturating_sub(report.rejected.len() as u64);
+    if hidden > 0 {
+        lines.push(format!("  … et {hidden} autres rejetées"));
+    }
+    lines.push(if report.rejected_count > 0 {
+        format!(
+            "Bilan : import partiel, {} ligne(s) rejetée(s)",
+            report.rejected_count
+        )
+    } else if report.imported == 0 {
+        "Bilan : aucune signature dans le fichier".to_string()
+    } else {
+        format!("Bilan : {} signature(s) importée(s)", report.imported)
+    });
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
+    use antivirus_core::RejectedLine;
     use antivirus_core::application::domain::file::{FileDigests, FilePath, FileSize, FileType};
     use antivirus_core::application::domain::scanning::{Scan, ScanId};
     use antivirus_core::application::use_cases::FileFailure;
@@ -308,6 +361,19 @@ mod tests {
         ScanReport {
             scan: scan.complete(),
             failures,
+        }
+    }
+
+    fn import_report(imported: usize, rejected_count: u64, listed: u64) -> ImportReport {
+        ImportReport {
+            imported,
+            rejected_count,
+            rejected: (1..=listed)
+                .map(|line| RejectedLine {
+                    line,
+                    reason: "score invalide".into(),
+                })
+                .collect(),
         }
     }
 
@@ -406,5 +472,45 @@ mod tests {
     #[test]
     fn init_db_does_not_take_a_db_option() {
         assert_eq!(parse(&["init-db", "--db", "/a", "/b"]), None);
+    }
+
+    #[test]
+    fn parses_import_db() {
+        assert_eq!(
+            parse(&["import-db", "/s.db", "/liste.txt"]),
+            Some(Cli::ImportDb {
+                database: PathBuf::from("/s.db"),
+                list: PathBuf::from("/liste.txt")
+            })
+        );
+    }
+
+    #[test]
+    fn import_db_requires_two_paths_and_no_db_option() {
+        assert_eq!(parse(&["import-db", "/s.db"]), None);
+        assert_eq!(parse(&["import-db", "/a", "/b", "/c"]), None);
+        assert_eq!(parse(&["import-db", "--db", "/x", "/a", "/b"]), None);
+    }
+
+    #[test]
+    fn import_report_lists_rejected_lines() {
+        let text = render_import(&import_report(10, 2, 2), Path::new("/s.db"));
+        assert!(text.contains("ligne 1 : score invalide"));
+        assert!(text.contains("ligne 2 : score invalide"));
+        assert!(text.contains("Lignes importées : 10"));
+    }
+
+    #[test]
+    fn import_report_summarizes_hidden_rejections() {
+        let text = render_import(&import_report(0, 150, 100), Path::new("/s.db"));
+        assert!(text.contains("50 autres rejetées"));
+    }
+
+    #[test]
+    fn import_with_rejections_is_not_a_clean_success() {
+        let partial = import_report(10, 1, 1);
+        assert_eq!(import_exit_status(&partial), 3);
+        assert!(render_import(&partial, Path::new("/s.db")).contains("partiel"));
+        assert_eq!(import_exit_status(&import_report(10, 0, 0)), 0);
     }
 }
