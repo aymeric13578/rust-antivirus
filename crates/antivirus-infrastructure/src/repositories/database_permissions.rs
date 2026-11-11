@@ -50,21 +50,8 @@ pub fn write_exposure(_path: &Path) -> Option<String> {
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    use antivirus_domain::detection::ThreatScore;
-    use antivirus_domain::file::{FileHash, HashAlgorithm};
-    use antivirus_domain::signature::Signature;
-
     use super::*;
-    use crate::repositories::SqliteSignatureRepository;
-
-    fn sig() -> Signature {
-        Signature::new(
-            FileHash::from_digest(HashAlgorithm::Sha256, [1; 32]),
-            "Test.A",
-            ThreatScore::new(50).unwrap(),
-        )
-        .unwrap()
-    }
+    use crate::test_support::{import_text, line};
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -78,7 +65,7 @@ mod tests {
     fn new_database_is_private() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sig.db");
-        SqliteSignatureRepository::import(&db, [sig()]).unwrap();
+        import_text(&db, &line(1)).unwrap();
         assert_eq!(mode(&db), 0o600);
     }
 
@@ -86,9 +73,9 @@ mod tests {
     fn existing_database_keeps_its_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sig.db");
-        SqliteSignatureRepository::import(&db, [sig()]).unwrap();
+        import_text(&db, &line(1)).unwrap();
         set_mode(&db, 0o644);
-        SqliteSignatureRepository::import(&db, [sig()]).unwrap();
+        import_text(&db, &line(2)).unwrap();
         assert_eq!(mode(&db), 0o644);
     }
 
@@ -99,7 +86,7 @@ mod tests {
         let link = dir.path().join("link.db");
         symlink(&target, &link).unwrap();
 
-        let result = SqliteSignatureRepository::import(&link, [sig()]);
+        let result = import_text(&link, &line(1));
         assert!(matches!(
             result.err(),
             Some(SignatureRepositoryError::Unavailable(_))

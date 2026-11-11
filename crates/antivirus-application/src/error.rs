@@ -32,12 +32,15 @@ impl std::error::Error for FileAccessError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignatureRepositoryError {
     Unavailable(String),
+    /// Liste ou base non authentique (signature absente, invalide, contenu altéré).
+    Untrusted(String),
 }
 
 impl fmt::Display for SignatureRepositoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable(msg) => write!(f, "base de signatures indisponible : {msg}"),
+            Self::Untrusted(msg) => write!(f, "base de signatures non fiable : {msg}"),
         }
     }
 }

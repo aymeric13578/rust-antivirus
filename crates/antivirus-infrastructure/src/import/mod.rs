@@ -6,7 +6,8 @@ use std::fmt;
 use antivirus_application::error::SignatureRepositoryError;
 
 pub use signature_import::{ImportReport, import_signature_file};
-pub use signature_list::RejectedLine;
+pub(crate) use signature_list::parse_signature_list;
+pub use signature_list::{MAX_INPUT_BYTES, RejectedLine};
 
 /// Échec qui empêche tout l'import (les lignes invalides sont comptées, pas fatales).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,10 +22,7 @@ impl fmt::Display for ImportError {
         match self {
             Self::Io(msg) => write!(f, "lecture impossible : {msg}"),
             Self::InputTooLarge { limit } => {
-                write!(
-                    f,
-                    "fichier de signatures trop volumineux (limite {limit} octets)"
-                )
+                write!(f, "fichier trop volumineux (limite {limit} octets)")
             }
             Self::Database(e) => write!(f, "{e}"),
         }

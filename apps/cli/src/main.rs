@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,31 +8,55 @@ use antivirus_core::application::commands::{AnalyzeFileCommand, ScanDirectoryCom
 use antivirus_core::application::domain::detection::{DetectionVerdict, ThreatScore};
 use antivirus_core::application::domain::file::FilePath;
 use antivirus_core::application::domain::scanning::{ScanCounters, ScanEvent};
-use antivirus_core::application::error::SignatureRepositoryError;
 use antivirus_core::application::ports::{EventPublisher, SignatureRepository};
 use antivirus_core::application::use_cases::{FileAnalysis, ScanReport};
 use antivirus_core::{
-    ImportReport, analyzer_with, builtin_repository, import_signature_file,
-    init_signature_database, new_scan_id, open_signature_database, scanner_with,
+    ImportReport, analyzer_with, build_verifier, builtin_repository, generate_key_pair,
+    import_signature_file, new_scan_id, open_signature_database, scanner_with, sign_list_file,
+    write_exposure,
 };
 
-const USAGE: &str = "usage : antivirus-cli analyze [--db <base>] <fichier>\n\
-                     \x20       antivirus-cli scan [--db <base>] <dossier>\n\
-                     \x20       antivirus-cli init-db <base>\n\
-                     \x20       antivirus-cli import-db <base> <fichier-de-signatures>";
+const USAGE: &str = "usage : antivirus-cli analyze [--db <base>] [--trust <confiance>] <fichier>\n\
+                     \x20       antivirus-cli scan [--db <base>] [--trust <confiance>] <dossier>\n\
+                     \x20       antivirus-cli import-db [--trust <confiance>] <base> <liste> <liste.sig>\n\
+                     \x20       antivirus-cli gen-key <id> <clé-privée> <clé-publique>\n\
+                     \x20       antivirus-cli sign-list <clé-privée> <liste> <liste.sig>";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
-    Analyze { db: Option<PathBuf>, path: PathBuf },
-    Scan { db: Option<PathBuf>, root: PathBuf },
-    InitDb { path: PathBuf },
-    ImportDb { database: PathBuf, list: PathBuf },
+    Analyze {
+        db: Option<PathBuf>,
+        trust: Option<PathBuf>,
+        path: PathBuf,
+    },
+    Scan {
+        db: Option<PathBuf>,
+        trust: Option<PathBuf>,
+        root: PathBuf,
+    },
+    ImportDb {
+        trust: Option<PathBuf>,
+        database: PathBuf,
+        list: PathBuf,
+        signature: PathBuf,
+    },
+    GenKey {
+        key_id: String,
+        private: PathBuf,
+        public: PathBuf,
+    },
+    SignList {
+        private: PathBuf,
+        list: PathBuf,
+        signature: PathBuf,
+    },
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Cli> {
     let mut args = args.into_iter();
     let command = args.next()?;
     let mut db = None;
+    let mut trust = None;
     let mut positionals: Vec<PathBuf> = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--db" {
@@ -39,19 +64,44 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Cli> {
                 return None;
             }
             db = Some(PathBuf::from(args.next()?));
-        } else if positionals.len() < 2 {
+        } else if arg == "--trust" {
+            if trust.is_some() {
+                return None;
+            }
+            trust = Some(PathBuf::from(args.next()?));
+        } else if positionals.len() < 3 {
             positionals.push(PathBuf::from(arg));
         } else {
             return None;
         }
     }
-    let mut positionals = positionals.into_iter();
-    match (command.to_str()?, positionals.next(), positionals.next()) {
-        ("analyze", Some(path), None) => Some(Cli::Analyze { db, path }),
-        ("scan", Some(root), None) => Some(Cli::Scan { db, root }),
-        ("init-db", Some(path), None) if db.is_none() => Some(Cli::InitDb { path }),
-        ("import-db", Some(database), Some(list)) if db.is_none() => {
-            Some(Cli::ImportDb { database, list })
+    let mut p = positionals.into_iter();
+    match (command.to_str()?, p.next(), p.next(), p.next()) {
+        ("analyze", Some(path), None, None) => Some(Cli::Analyze { db, trust, path }),
+        ("scan", Some(root), None, None) => Some(Cli::Scan { db, trust, root }),
+        ("import-db", Some(database), Some(list), Some(signature)) if db.is_none() => {
+            Some(Cli::ImportDb {
+                trust,
+                database,
+                list,
+                signature,
+            })
+        }
+        ("gen-key", Some(id), Some(private), Some(public)) if db.is_none() && trust.is_none() => {
+            Some(Cli::GenKey {
+                key_id: id.to_str()?.to_owned(),
+                private,
+                public,
+            })
+        }
+        ("sign-list", Some(private), Some(list), Some(signature))
+            if db.is_none() && trust.is_none() =>
+        {
+            Some(Cli::SignList {
+                private,
+                list,
+                signature,
+            })
         }
         _ => None,
     }
@@ -70,35 +120,66 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     match cli {
-        Cli::Analyze { db, path } => analyze(db, path),
-        Cli::Scan { db, root } => scan(db, root),
-        Cli::InitDb { path } => init_db(path),
-        Cli::ImportDb { database, list } => import_db(&database, &list),
+        Cli::Analyze { db, trust, path } => analyze(db, trust, path),
+        Cli::Scan { db, trust, root } => scan(db, trust, root),
+        Cli::ImportDb {
+            trust,
+            database,
+            list,
+            signature,
+        } => import_db(trust, &database, &list, &signature),
+        Cli::GenKey {
+            key_id,
+            private,
+            public,
+        } => gen_key(&key_id, &private, &public),
+        Cli::SignList {
+            private,
+            list,
+            signature,
+        } => sign_list(&private, &list, &signature),
     }
 }
 
+fn fail(e: impl Display) -> ExitCode {
+    eprintln!("erreur : {e}");
+    ExitCode::from(2)
+}
+
+fn warn_if_exposed(path: &Path, what: &str) {
+    if let Some(warning) = write_exposure(path) {
+        tracing::warn!(file = %path.display(), "{what} : {warning}");
+    }
+}
+
+/// Dépôt de signatures : base authentifiée (--db) ou signature de test EICAR seule.
 fn repository(
     db: Option<PathBuf>,
-) -> Result<Box<dyn SignatureRepository>, SignatureRepositoryError> {
-    if let Some(path) = db {
-        if let Some(warning) = antivirus_core::write_exposure(&path) {
-            tracing::warn!(base = %path.display(), "{warning}");
+    trust: Option<PathBuf>,
+) -> Result<Box<dyn SignatureRepository>, String> {
+    let Some(path) = db else {
+        if trust.is_some() {
+            tracing::warn!("--trust ignoré : aucune base indiquée (--db)");
         }
-        return open_signature_database(&path);
+        tracing::warn!(
+            "aucune base de signatures indiquée (--db) : seule la signature de test EICAR est active"
+        );
+        return Ok(builtin_repository());
+    };
+    warn_if_exposed(&path, "base de signatures");
+    if let Some(trust) = &trust {
+        warn_if_exposed(trust, "fichier de confiance");
     }
-    tracing::warn!(
-        "aucune base de signatures indiquée (--db) : seule la signature de test EICAR est active"
-    );
-    Ok(builtin_repository())
+    let verifier = build_verifier(trust.as_deref()).map_err(|e| e.to_string())?;
+    let opened = open_signature_database(&path, &*verifier).map_err(|e| e.to_string())?;
+    tracing::info!(base = %path.display(), signed_by = %opened.signed_by, "base de signatures authentifiée");
+    Ok(opened.repository)
 }
 
-fn analyze(db: Option<PathBuf>, path: PathBuf) -> ExitCode {
-    let signatures = match repository(db) {
+fn analyze(db: Option<PathBuf>, trust: Option<PathBuf>, path: PathBuf) -> ExitCode {
+    let signatures = match repository(db, trust) {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("erreur : {e}");
-            return ExitCode::from(2);
-        }
+        Err(e) => return fail(e),
     };
     match analyzer_with(signatures).execute(AnalyzeFileCommand { path }) {
         Ok(analysis) => {
@@ -109,20 +190,14 @@ fn analyze(db: Option<PathBuf>, path: PathBuf) -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        Err(e) => {
-            eprintln!("erreur : {e}");
-            ExitCode::from(2)
-        }
+        Err(e) => fail(e),
     }
 }
 
-fn scan(db: Option<PathBuf>, root: PathBuf) -> ExitCode {
-    let signatures = match repository(db) {
+fn scan(db: Option<PathBuf>, trust: Option<PathBuf>, root: PathBuf) -> ExitCode {
+    let signatures = match repository(db, trust) {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("erreur : {e}");
-            return ExitCode::from(2);
-        }
+        Err(e) => return fail(e),
     };
     let publisher = CliPublisher::default();
     let scanner = scanner_with(signatures, publisher.clone());
@@ -134,36 +209,55 @@ fn scan(db: Option<PathBuf>, root: PathBuf) -> ExitCode {
             println!("{}", render_scan(&report, &publisher.take_threats()));
             ExitCode::from(exit_status(report.scan.counters()))
         }
-        Err(e) => {
-            eprintln!("erreur : {e}");
-            ExitCode::from(2)
-        }
+        Err(e) => fail(e),
     }
 }
 
-fn init_db(path: PathBuf) -> ExitCode {
-    match init_signature_database(&path) {
-        Ok(n) => {
-            println!("{n} signature(s) écrite(s) dans {}", path.display());
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("erreur : {e}");
-            ExitCode::from(2)
-        }
+fn import_db(trust: Option<PathBuf>, database: &Path, list: &Path, signature: &Path) -> ExitCode {
+    if let Some(trust) = &trust {
+        warn_if_exposed(trust, "fichier de confiance");
     }
-}
-
-fn import_db(database: &Path, list: &Path) -> ExitCode {
-    match import_signature_file(database, list) {
+    let verifier = match build_verifier(trust.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    match import_signature_file(database, list, signature, &*verifier) {
         Ok(report) => {
             println!("{}", render_import(&report, database));
             ExitCode::from(import_exit_status(&report))
         }
-        Err(e) => {
-            eprintln!("erreur : {e}");
-            ExitCode::from(2)
+        Err(e) => fail(e),
+    }
+}
+
+fn gen_key(key_id: &str, private: &Path, public: &Path) -> ExitCode {
+    match generate_key_pair(key_id, private, public) {
+        Ok(()) => {
+            println!("Clé « {key_id} » créée.");
+            println!(
+                "  clé privée   : {} (secrète : ne la copiez nulle part)",
+                private.display()
+            );
+            println!(
+                "  clé publique : {} (à ajouter au fichier de confiance, --trust)",
+                public.display()
+            );
+            ExitCode::SUCCESS
         }
+        Err(e) => fail(e),
+    }
+}
+
+fn sign_list(private: &Path, list: &Path, signature: &Path) -> ExitCode {
+    match sign_list_file(private, list, signature) {
+        Ok(key_id) => {
+            println!(
+                "Liste signée avec la clé « {key_id} » : {}",
+                signature.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
     }
 }
 
@@ -302,9 +396,10 @@ fn render_scan(report: &ScanReport, threats: &[Threat]) -> String {
 
 fn render_import(report: &ImportReport, database: &Path) -> String {
     let mut lines = vec![
-        format!("Base             : {}", database.display()),
-        format!("Lignes importées : {}", report.imported),
-        format!("Lignes rejetées  : {}", report.rejected_count),
+        format!("{:<18} : {}", "Base", database.display()),
+        format!("{:<18} : {}", "Signée par", report.key_id),
+        format!("{:<18} : {}", "Signatures en base", report.signatures),
+        format!("{:<18} : {}", "Lignes rejetées", report.rejected_count),
     ];
     for r in &report.rejected {
         lines.push(format!("  ligne {} : {}", r.line, r.reason));
@@ -320,10 +415,11 @@ fn render_import(report: &ImportReport, database: &Path) -> String {
             "Bilan : import partiel, {} ligne(s) rejetée(s)",
             report.rejected_count
         )
-    } else if report.imported == 0 {
-        "Bilan : aucune signature dans le fichier".to_string()
     } else {
-        format!("Bilan : {} signature(s) importée(s)", report.imported)
+        format!(
+            "Bilan : liste authentifiée, {} signature(s) en base",
+            report.signatures
+        )
     });
     lines.join("\n")
 }
@@ -367,9 +463,10 @@ mod tests {
         }
     }
 
-    fn import_report(imported: usize, rejected_count: u64, listed: u64) -> ImportReport {
+    fn import_report(signatures: usize, rejected_count: u64, listed: u64) -> ImportReport {
         ImportReport {
-            imported,
+            signatures,
+            key_id: "prod-2026".into(),
             rejected_count,
             rejected: (1..=listed)
                 .map(|line| RejectedLine {
@@ -382,6 +479,10 @@ mod tests {
 
     fn parse(v: &[&str]) -> Option<Cli> {
         parse_args(v.iter().map(|s| OsString::from(*s)))
+    }
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
     }
 
     #[test]
@@ -427,30 +528,40 @@ mod tests {
     }
 
     #[test]
-    fn parses_simple_commands() {
+    fn parses_analyze_and_scan() {
         assert_eq!(
             parse(&["analyze", "/f"]),
             Some(Cli::Analyze {
                 db: None,
-                path: PathBuf::from("/f")
+                trust: None,
+                path: p("/f")
             })
         );
         assert_eq!(
-            parse(&["init-db", "/s.db"]),
-            Some(Cli::InitDb {
-                path: PathBuf::from("/s.db")
+            parse(&["scan", "/d"]),
+            Some(Cli::Scan {
+                db: None,
+                trust: None,
+                root: p("/d")
             })
         );
     }
 
     #[test]
-    fn db_option_is_accepted_before_or_after_the_target() {
+    fn options_are_accepted_before_or_after_the_target() {
         let expected = Some(Cli::Scan {
-            db: Some(PathBuf::from("/s.db")),
-            root: PathBuf::from("/d"),
+            db: Some(p("/s.db")),
+            trust: Some(p("/t")),
+            root: p("/d"),
         });
-        assert_eq!(parse(&["scan", "--db", "/s.db", "/d"]), expected);
-        assert_eq!(parse(&["scan", "/d", "--db", "/s.db"]), expected);
+        assert_eq!(
+            parse(&["scan", "--db", "/s.db", "--trust", "/t", "/d"]),
+            expected
+        );
+        assert_eq!(
+            parse(&["scan", "/d", "--trust", "/t", "--db", "/s.db"]),
+            expected
+        );
     }
 
     #[test]
@@ -462,50 +573,81 @@ mod tests {
     #[test]
     fn rejects_unknown_command_and_extra_arguments() {
         assert_eq!(parse(&["delete", "/f"]), None);
+        assert_eq!(parse(&["init-db", "/s.db"]), None);
         assert_eq!(parse(&["scan", "/a", "/b"]), None);
         assert_eq!(parse(&[]), None);
     }
 
     #[test]
-    fn rejects_duplicate_or_dangling_db_option() {
+    fn rejects_duplicate_or_dangling_options() {
         assert_eq!(parse(&["scan", "--db", "/a", "--db", "/b", "/d"]), None);
+        assert_eq!(
+            parse(&["scan", "--trust", "/a", "--trust", "/b", "/d"]),
+            None
+        );
         assert_eq!(parse(&["scan", "/d", "--db"]), None);
-    }
-
-    #[test]
-    fn init_db_does_not_take_a_db_option() {
-        assert_eq!(parse(&["init-db", "--db", "/a", "/b"]), None);
+        assert_eq!(parse(&["scan", "/d", "--trust"]), None);
     }
 
     #[test]
     fn parses_import_db() {
         assert_eq!(
-            parse(&["import-db", "/s.db", "/liste.txt"]),
+            parse(&["import-db", "--trust", "/t", "/s.db", "/l.txt", "/l.sig"]),
             Some(Cli::ImportDb {
-                database: PathBuf::from("/s.db"),
-                list: PathBuf::from("/liste.txt")
+                trust: Some(p("/t")),
+                database: p("/s.db"),
+                list: p("/l.txt"),
+                signature: p("/l.sig")
             })
         );
     }
 
     #[test]
-    fn import_db_requires_two_paths_and_no_db_option() {
-        assert_eq!(parse(&["import-db", "/s.db"]), None);
-        assert_eq!(parse(&["import-db", "/a", "/b", "/c"]), None);
-        assert_eq!(parse(&["import-db", "--db", "/x", "/a", "/b"]), None);
+    fn import_db_requires_three_paths_and_no_db_option() {
+        assert_eq!(parse(&["import-db", "/s.db", "/l.txt"]), None);
+        assert_eq!(parse(&["import-db", "/a", "/b", "/c", "/d"]), None);
+        assert_eq!(parse(&["import-db", "--db", "/x", "/a", "/b", "/c"]), None);
     }
 
     #[test]
-    fn import_report_lists_rejected_lines() {
+    fn parses_key_commands() {
+        assert_eq!(
+            parse(&["gen-key", "prod-2026", "/k", "/k.pub"]),
+            Some(Cli::GenKey {
+                key_id: "prod-2026".into(),
+                private: p("/k"),
+                public: p("/k.pub")
+            })
+        );
+        assert_eq!(
+            parse(&["sign-list", "/k", "/l.txt", "/l.sig"]),
+            Some(Cli::SignList {
+                private: p("/k"),
+                list: p("/l.txt"),
+                signature: p("/l.sig")
+            })
+        );
+    }
+
+    #[test]
+    fn key_commands_take_no_options() {
+        assert_eq!(parse(&["gen-key", "--trust", "/t", "id", "/k", "/p"]), None);
+        assert_eq!(parse(&["sign-list", "--db", "/d", "/k", "/l", "/s"]), None);
+        assert_eq!(parse(&["gen-key", "id", "/k"]), None);
+    }
+
+    #[test]
+    fn import_report_lists_rejected_lines_and_the_signer() {
         let text = render_import(&import_report(10, 2, 2), Path::new("/s.db"));
         assert!(text.contains("ligne 1 : score invalide"));
         assert!(text.contains("ligne 2 : score invalide"));
-        assert!(text.contains("Lignes importées : 10"));
+        assert!(text.contains("Signatures en base : 10"));
+        assert!(text.contains("prod-2026"));
     }
 
     #[test]
     fn import_report_summarizes_hidden_rejections() {
-        let text = render_import(&import_report(0, 150, 100), Path::new("/s.db"));
+        let text = render_import(&import_report(1, 150, 100), Path::new("/s.db"));
         assert!(text.contains("50 autres rejetées"));
     }
 

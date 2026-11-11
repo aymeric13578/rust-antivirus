@@ -2,8 +2,11 @@
 //! Les applications (cli, desktop) ne dépendent que de cette crate.
 pub use antivirus_application as application;
 pub use antivirus_infrastructure::{
-    ImportError, ImportReport, RejectedLine, import_signature_file,
+    ImportError, ImportReport, RejectedLine, import_signature_file, write_exposure,
 };
+
+mod signing;
+pub use signing::{KeyToolError, build_verifier, generate_key_pair, sign_list_file};
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,7 +16,7 @@ use antivirus_application::domain::file::{FileHash, FileSize, HashAlgorithm};
 use antivirus_application::domain::scanning::ScanId;
 use antivirus_application::domain::signature::Signature;
 use antivirus_application::error::SignatureRepositoryError;
-use antivirus_application::ports::{EventPublisher, SignatureRepository};
+use antivirus_application::ports::{ContentVerifier, EventPublisher, SignatureRepository};
 use antivirus_application::use_cases::{AnalyzeFileUseCase, ScanDirectoryUseCase};
 use antivirus_detection::MagicBytesDetector;
 use antivirus_infrastructure::{
@@ -34,7 +37,7 @@ pub type DefaultAnalyzer = AnalyzeFileUseCase<
     Box<dyn SignatureRepository>,
 >;
 
-/// Signatures de test embarquées.
+/// Signatures de test embarquées (jamais écrites en base : le code est la source de confiance).
 fn builtin_signatures() -> Vec<Signature> {
     let hash =
         FileHash::from_hex(HashAlgorithm::Sha256, EICAR_SHA256).expect("constante EICAR valide");
@@ -47,16 +50,23 @@ pub fn builtin_repository() -> Box<dyn SignatureRepository> {
     Box::new(InMemorySignatureRepository::new(builtin_signatures()))
 }
 
-/// Ouvre une base de signatures SQLite en lecture seule.
-pub fn open_signature_database(
-    path: &Path,
-) -> Result<Box<dyn SignatureRepository>, SignatureRepositoryError> {
-    Ok(Box::new(SqliteSignatureRepository::open(path)?))
+/// Base authentifiée, et identifiant de la clé qui a signé sa liste.
+pub struct OpenedDatabase {
+    pub repository: Box<dyn SignatureRepository>,
+    pub signed_by: String,
 }
 
-/// Crée (ou met à jour) une base SQLite contenant les signatures intégrées.
-pub fn init_signature_database(path: &Path) -> Result<usize, SignatureRepositoryError> {
-    SqliteSignatureRepository::import(path, builtin_signatures())
+/// Ouvre une base de signatures SQLite en lecture seule et vérifie son authenticité.
+pub fn open_signature_database(
+    path: &Path,
+    verifier: &dyn ContentVerifier,
+) -> Result<OpenedDatabase, SignatureRepositoryError> {
+    let database = SqliteSignatureRepository::open(path, verifier)?;
+    let signed_by = database.signed_by().to_string();
+    Ok(OpenedDatabase {
+        repository: Box::new(database),
+        signed_by,
+    })
 }
 
 pub fn analyzer_with(signatures: Box<dyn SignatureRepository>) -> DefaultAnalyzer {
@@ -93,4 +103,3 @@ pub fn new_scan_id() -> ScanId {
         .map_or(0, |d| d.as_nanos());
     ScanId::from_u128((nanos << 32) | u128::from(std::process::id()))
 }
-pub use antivirus_infrastructure::write_exposure;

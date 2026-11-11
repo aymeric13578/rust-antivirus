@@ -77,7 +77,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Envelope, VerificationError> {
     })
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -90,7 +90,7 @@ fn nibble(c: u8) -> Option<u8> {
     }
 }
 
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_hex(text: &str) -> Option<Vec<u8>> {
     let raw = text.as_bytes();
     if !raw.len().is_multiple_of(2) {
         return None;

@@ -1,18 +1,20 @@
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::Path;
 use std::sync::Mutex;
 
 use antivirus_application::error::SignatureRepositoryError;
-use antivirus_application::ports::SignatureRepository;
+use antivirus_application::ports::{ContentVerifier, SignatureRepository};
 use antivirus_domain::detection::ThreatScore;
 use antivirus_domain::file::FileHash;
 use antivirus_domain::signature::Signature;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::database_permissions::create_private_if_missing;
+use crate::import::{ImportReport, parse_signature_list};
 
-/// Version du schéma, stockée dans `PRAGMA user_version` (voir ADR-012).
-const SCHEMA_VERSION: i32 = 1;
+/// Version du schéma (`PRAGMA user_version`, voir ADR-016). Doit égaler le PRAGMA de SCHEMA.
+const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS signatures (
@@ -22,11 +24,25 @@ CREATE TABLE IF NOT EXISTS signatures (
     score       INTEGER NOT NULL CHECK (score BETWEEN 0 AND 100),
     PRIMARY KEY (algorithm, digest)
 ) WITHOUT ROWID;
-PRAGMA user_version = 1;
+CREATE TABLE IF NOT EXISTS list_meta (
+    id   INTEGER PRIMARY KEY CHECK (id = 1),
+    list BLOB NOT NULL,
+    sig  BLOB NOT NULL
+);
+PRAGMA user_version = 2;
 ";
+
+const MISMATCH: &str = "le contenu de la base ne correspond pas à la liste signée";
+
+type Key = (String, Vec<u8>);
+type Value = (String, i64);
 
 fn unavailable(e: impl Display) -> SignatureRepositoryError {
     SignatureRepositoryError::Unavailable(e.to_string())
+}
+
+fn untrusted(e: impl Display) -> SignatureRepositoryError {
+    SignatureRepositoryError::Untrusted(e.to_string())
 }
 
 fn user_version(conn: &Connection) -> Result<i32, SignatureRepositoryError> {
@@ -34,14 +50,85 @@ fn user_version(conn: &Connection) -> Result<i32, SignatureRepositoryError> {
         .map_err(unavailable)
 }
 
-/// Dépôt de signatures SQLite. Ouvert en lecture seule pour scanner.
+/// Contenu attendu de la table d'après la liste (la dernière ligne l'emporte).
+fn expected_rows(signatures: &[Signature]) -> HashMap<Key, Value> {
+    signatures
+        .iter()
+        .map(|s| {
+            (
+                (
+                    s.hash().algorithm().name().to_string(),
+                    s.hash().as_bytes().to_vec(),
+                ),
+                (s.threat_name().to_string(), i64::from(s.score().value())),
+            )
+        })
+        .collect()
+}
+
+/// La table doit contenir exactement les lignes attendues, ni plus ni moins.
+fn verify_table(
+    conn: &Connection,
+    expected: &HashMap<Key, Value>,
+) -> Result<(), SignatureRepositoryError> {
+    let mut stmt = conn
+        .prepare("SELECT algorithm, digest, threat_name, score FROM signatures")
+        .map_err(unavailable)?;
+    let mut rows = stmt.query([]).map_err(unavailable)?;
+    let mut count = 0usize;
+    while let Some(row) = rows.next().map_err(unavailable)? {
+        let key: Key = (
+            row.get(0).map_err(unavailable)?,
+            row.get(1).map_err(unavailable)?,
+        );
+        let value: Value = (
+            row.get(2).map_err(unavailable)?,
+            row.get(3).map_err(unavailable)?,
+        );
+        if expected.get(&key) != Some(&value) {
+            return Err(untrusted(MISMATCH));
+        }
+        count += 1;
+    }
+    if count != expected.len() {
+        return Err(untrusted(MISMATCH));
+    }
+    Ok(())
+}
+
+fn check_importable(conn: &Connection) -> Result<(), SignatureRepositoryError> {
+    let version = user_version(conn)?;
+    let tables: i64 = conn
+        .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+        .map_err(unavailable)?;
+    match version {
+        0 if tables == 0 => Ok(()),
+        0 => Err(unavailable(
+            "fichier SQLite existant qui n'est pas une base de signatures",
+        )),
+        SCHEMA_VERSION => Ok(()),
+        1 => Err(unavailable(
+            "base non signée (schéma 1) : créez une nouvelle base avec import-db",
+        )),
+        other => Err(unavailable(format!(
+            "version de schéma {other}, attendue {SCHEMA_VERSION}"
+        ))),
+    }
+}
+
+/// Dépôt de signatures SQLite authentifié. Ouvert en lecture seule pour scanner.
 pub struct SqliteSignatureRepository {
     conn: Mutex<Connection>,
+    signed_by: String,
 }
 
 impl SqliteSignatureRepository {
-    /// Ouvre une base existante en lecture seule et vérifie qu'elle est exploitable.
-    pub fn open(path: &Path) -> Result<Self, SignatureRepositoryError> {
+    /// Ouvre une base, vérifie la signature de la liste stockée et que la table
+    /// correspond exactement à cette liste. Sinon : `Unavailable` ou `Untrusted`.
+    pub fn open(
+        path: &Path,
+        verifier: &dyn ContentVerifier,
+    ) -> Result<Self, SignatureRepositoryError> {
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -54,47 +141,58 @@ impl SqliteSignatureRepository {
                 "version de schéma {version}, attendue {SCHEMA_VERSION}"
             )));
         }
-        // Prouve que la table existe et que le fichier est lisible.
-        conn.query_row("SELECT 1 FROM signatures LIMIT 1", [], |_| Ok(()))
+
+        let stored: Option<(Vec<u8>, Vec<u8>)> = conn
+            .query_row("SELECT list, sig FROM list_meta WHERE id = 1", [], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
             .optional()
             .map_err(unavailable)?;
+        let Some((list, signature)) = stored else {
+            return Err(untrusted("signature de la liste absente de la base"));
+        };
+
+        let verified = verifier
+            .verify(&list, &signature)
+            .map_err(|e| untrusted(format!("signature invalide : {e}")))?;
+        let parsed = parse_signature_list(&list[..]).map_err(unavailable)?;
+        verify_table(&conn, &expected_rows(&parsed.signatures))?;
 
         Ok(Self {
             conn: Mutex::new(conn),
+            signed_by: verified.key_id,
         })
     }
 
-    /// Crée ou met à jour une base (une seule transaction). Rend le nombre de
-    /// signatures écrites. Refuse un fichier SQLite qui n'est pas une base de signatures.
-    pub fn import(
+    /// Identifiant de la clé qui a signé la liste de cette base.
+    pub fn signed_by(&self) -> &str {
+        &self.signed_by
+    }
+
+    /// Remplace le contenu de la base par une liste SIGNÉE. La signature est vérifiée
+    /// AVANT toute écriture : si elle échoue, la base n'est ni créée ni modifiée.
+    pub fn import_signed(
         path: &Path,
-        signatures: impl IntoIterator<Item = Signature>,
-    ) -> Result<usize, SignatureRepositoryError> {
+        list: &[u8],
+        signature_file: &[u8],
+        verifier: &dyn ContentVerifier,
+    ) -> Result<ImportReport, SignatureRepositoryError> {
+        let verified = verifier
+            .verify(list, signature_file)
+            .map_err(|e| untrusted(format!("signature refusée : {e}")))?;
+        let parsed = parse_signature_list(list).map_err(unavailable)?;
+        if parsed.signatures.is_empty() {
+            return Err(unavailable("la liste ne contient aucune signature valide"));
+        }
+
         create_private_if_missing(path)?;
         let mut conn = Connection::open(path).map_err(unavailable)?;
-
-        let version = user_version(&conn)?;
-        let tables: i64 = conn
-            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
-            .map_err(unavailable)?;
-        match version {
-            0 if tables == 0 => {} // base neuve : le schéma est créé ci-dessous
-            SCHEMA_VERSION => {}
-            0 => {
-                return Err(unavailable(
-                    "fichier SQLite existant qui n'est pas une base de signatures",
-                ));
-            }
-            other => {
-                return Err(unavailable(format!(
-                    "version de schéma {other}, attendue {SCHEMA_VERSION}"
-                )));
-            }
-        }
+        check_importable(&conn)?;
 
         let tx = conn.transaction().map_err(unavailable)?;
         tx.execute_batch(SCHEMA).map_err(unavailable)?;
-        let mut written = 0;
+        tx.execute("DELETE FROM signatures", [])
+            .map_err(unavailable)?;
         {
             let mut insert = tx
                 .prepare(
@@ -102,7 +200,7 @@ impl SqliteSignatureRepository {
                      VALUES (?1, ?2, ?3, ?4)",
                 )
                 .map_err(unavailable)?;
-            for s in signatures {
+            for s in &parsed.signatures {
                 insert
                     .execute(params![
                         s.hash().algorithm().name(),
@@ -111,11 +209,24 @@ impl SqliteSignatureRepository {
                         s.score().value()
                     ])
                     .map_err(unavailable)?;
-                written += 1;
             }
         }
+        tx.execute(
+            "INSERT OR REPLACE INTO list_meta (id, list, sig) VALUES (1, ?1, ?2)",
+            params![list, signature_file],
+        )
+        .map_err(unavailable)?;
+        let stored: i64 = tx
+            .query_row("SELECT count(*) FROM signatures", [], |r| r.get(0))
+            .map_err(unavailable)?;
         tx.commit().map_err(unavailable)?;
-        Ok(written)
+
+        Ok(ImportReport {
+            signatures: usize::try_from(stored).map_err(unavailable)?,
+            key_id: verified.key_id,
+            rejected_count: parsed.rejected_count,
+            rejected: parsed.rejected,
+        })
     }
 }
 
@@ -155,111 +266,135 @@ mod tests {
     use antivirus_domain::file::HashAlgorithm;
 
     use super::*;
+    use crate::test_support::{SumVerifier, hash, import_text, line};
 
-    fn sig(byte: u8, name: &str) -> Signature {
-        Signature::new(
-            FileHash::from_digest(HashAlgorithm::Sha256, [byte; 32]),
-            name,
-            ThreatScore::new(80).unwrap(),
-        )
-        .unwrap()
+    fn open(db: &Path) -> Result<SqliteSignatureRepository, SignatureRepositoryError> {
+        SqliteSignatureRepository::open(db, &SumVerifier)
     }
 
     fn is_unavailable<T>(r: Result<T, SignatureRepositoryError>) -> bool {
         matches!(r.err(), Some(SignatureRepositoryError::Unavailable(_)))
     }
 
+    fn is_untrusted<T>(r: Result<T, SignatureRepositoryError>) -> bool {
+        matches!(r.err(), Some(SignatureRepositoryError::Untrusted(_)))
+    }
+
+    fn tamper(db: &Path, sql: &str) {
+        Connection::open(db).unwrap().execute_batch(sql).unwrap();
+    }
+
     #[test]
-    fn finds_an_imported_signature() {
+    fn finds_an_imported_signature_and_reports_the_signer() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sig.db");
-        let s = sig(1, "Test.A");
-        assert_eq!(SqliteSignatureRepository::import(&db, [s.clone()]), Ok(1));
+        assert_eq!(import_text(&db, &line(1)).unwrap().signatures, 1);
 
-        let repo = SqliteSignatureRepository::open(&db).unwrap();
-        assert_eq!(repo.find_by_hash(s.hash()), Ok(Some(s)));
+        let repo = open(&db).unwrap();
+        let found = repo.find_by_hash(&hash(1)).unwrap().unwrap();
+        assert_eq!(found.threat_name(), "Test.Threat1");
+        assert_eq!(repo.signed_by(), "test-key");
     }
 
     #[test]
     fn unknown_hash_is_none_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sig.db");
-        SqliteSignatureRepository::import(&db, [sig(1, "Test.A")]).unwrap();
-
-        let repo = SqliteSignatureRepository::open(&db).unwrap();
-        let other = FileHash::from_digest(HashAlgorithm::Sha256, [2; 32]);
-        assert_eq!(repo.find_by_hash(&other), Ok(None));
+        import_text(&db, &line(1)).unwrap();
+        assert_eq!(open(&db).unwrap().find_by_hash(&hash(2)), Ok(None));
     }
 
     #[test]
     fn same_digest_with_another_algorithm_does_not_match() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sig.db");
-        SqliteSignatureRepository::import(&db, [sig(1, "Test.A")]).unwrap();
-
-        let repo = SqliteSignatureRepository::open(&db).unwrap();
-        let other = FileHash::from_digest(HashAlgorithm::Blake3, [1; 32]);
-        assert_eq!(repo.find_by_hash(&other), Ok(None));
+        import_text(&db, &line(1)).unwrap();
+        let other = FileHash::from_hex(HashAlgorithm::Blake3, &format!("{:064x}", 1)).unwrap();
+        assert_eq!(open(&db).unwrap().find_by_hash(&other), Ok(None));
     }
 
     #[test]
-    fn importing_twice_replaces_the_entry() {
+    fn importing_again_replaces_the_whole_content() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sig.db");
-        SqliteSignatureRepository::import(&db, [sig(1, "Old.Name")]).unwrap();
-        SqliteSignatureRepository::import(&db, [sig(1, "New.Name")]).unwrap();
+        import_text(&db, &line(1)).unwrap();
+        import_text(&db, &line(2)).unwrap();
 
-        let repo = SqliteSignatureRepository::open(&db).unwrap();
-        let found = repo.find_by_hash(sig(1, "x").hash()).unwrap().unwrap();
-        assert_eq!(found.threat_name(), "New.Name");
+        let repo = open(&db).unwrap();
+        assert_eq!(repo.find_by_hash(&hash(1)), Ok(None));
+        assert!(repo.find_by_hash(&hash(2)).unwrap().is_some());
     }
 
     #[test]
-    fn missing_database_is_unavailable() {
+    fn duplicate_hash_last_line_wins_and_is_counted_once() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(is_unavailable(SqliteSignatureRepository::open(
-            &dir.path().join("missing.db")
-        )));
+        let db = dir.path().join("sig.db");
+        let text = format!(
+            "sha256 {0:064x} 50 Old.Name\nsha256 {0:064x} 60 New.Name\n",
+            7
+        );
+        assert_eq!(import_text(&db, &text).unwrap().signatures, 1);
+
+        let found = open(&db).unwrap().find_by_hash(&hash(7)).unwrap().unwrap();
+        assert_eq!(
+            (found.threat_name(), found.score().value()),
+            ("New.Name", 60)
+        );
     }
 
     #[test]
-    fn empty_file_is_unavailable() {
+    fn rejected_lines_are_reported_and_valid_ones_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("empty.db");
-        fs::write(&db, b"").unwrap();
-        assert!(is_unavailable(SqliteSignatureRepository::open(&db)));
+        let db = dir.path().join("sig.db");
+        let report = import_text(&db, &format!("{}garbage\n", line(1))).unwrap();
+        assert_eq!((report.signatures, report.rejected_count), (1, 1));
+        assert_eq!(report.rejected[0].line, 2);
+        assert!(open(&db).is_ok());
     }
 
     #[test]
-    fn garbage_file_is_unavailable() {
+    fn missing_empty_and_garbage_databases_are_unavailable() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("garbage.db");
-        fs::write(&db, vec![b'x'; 2048]).unwrap();
-        assert!(is_unavailable(SqliteSignatureRepository::open(&db)));
+        assert!(is_unavailable(open(&dir.path().join("missing.db"))));
+
+        let empty = dir.path().join("empty.db");
+        fs::write(&empty, b"").unwrap();
+        assert!(is_unavailable(open(&empty)));
+
+        let garbage = dir.path().join("garbage.db");
+        fs::write(&garbage, vec![b'x'; 2048]).unwrap();
+        assert!(is_unavailable(open(&garbage)));
     }
 
     #[test]
-    fn wrong_schema_version_is_unavailable() {
+    fn other_schema_versions_are_refused_on_open() {
+        for version in [1, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("v.db");
+            tamper(
+                &db,
+                &format!("CREATE TABLE signatures (x); PRAGMA user_version = {version};"),
+            );
+            assert!(is_unavailable(open(&db)), "version {version}");
+        }
+    }
+
+    #[test]
+    fn unsigned_schema_1_database_is_refused_on_import_too() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("v2.db");
-        let conn = Connection::open(&db).unwrap();
-        conn.execute_batch("CREATE TABLE signatures (x); PRAGMA user_version = 2;")
-            .unwrap();
-        drop(conn);
-        assert!(is_unavailable(SqliteSignatureRepository::open(&db)));
+        let db = dir.path().join("v1.db");
+        tamper(&db, "CREATE TABLE signatures (x); PRAGMA user_version = 1;");
+        assert!(is_unavailable(import_text(&db, &line(1))));
     }
 
     #[test]
     fn import_refuses_a_foreign_sqlite_file() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("foreign.db");
-        let conn = Connection::open(&db).unwrap();
-        conn.execute_batch("CREATE TABLE other (x);").unwrap();
+        tamper(&db, "CREATE TABLE other (x);");
 
-        assert!(is_unavailable(SqliteSignatureRepository::import(
-            &db,
-            [sig(1, "Test.A")]
-        )));
+        assert!(is_unavailable(import_text(&db, &line(1))));
+        let conn = Connection::open(&db).unwrap();
         let created: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE name = 'signatures'",
@@ -271,11 +406,48 @@ mod tests {
     }
 
     #[test]
+    fn bad_signature_is_refused_and_no_database_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sig.db");
+        let result =
+            SqliteSignatureRepository::import_signed(&db, line(1).as_bytes(), b"0", &SumVerifier);
+        assert!(is_untrusted(result));
+        assert!(!db.exists());
+    }
+
+    #[test]
+    fn list_without_any_valid_line_does_not_create_a_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sig.db");
+        assert!(is_unavailable(import_text(&db, "garbage\n")));
+        assert!(!db.exists());
+    }
+
+    #[test]
+    fn any_tampering_makes_the_database_untrusted() {
+        let attacks = [
+            "DELETE FROM signatures",
+            "INSERT INTO signatures VALUES ('sha256', zeroblob(32), 'Evil', 1)",
+            "UPDATE signatures SET score = 1",
+            "UPDATE signatures SET threat_name = 'Autre'",
+            "UPDATE list_meta SET list = CAST('autre' AS BLOB)",
+            "UPDATE list_meta SET sig = CAST('0' AS BLOB)",
+            "DELETE FROM list_meta",
+        ];
+        for sql in attacks {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("sig.db");
+            import_text(&db, &format!("{}{}", line(1), line(2))).unwrap();
+            tamper(&db, sql);
+            assert!(is_untrusted(open(&db)), "attaque : {sql}");
+        }
+    }
+
+    #[test]
     fn database_itself_refuses_an_invalid_score() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sig.db");
-        SqliteSignatureRepository::import(&db, [sig(1, "Test.A")]).unwrap();
-
+        import_text(&db, &line(1)).unwrap();
         let conn = Connection::open(&db).unwrap();
         assert!(
             conn.execute("UPDATE signatures SET score = 500", [])
