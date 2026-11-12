@@ -16,13 +16,15 @@ use antivirus_application::domain::file::{FileHash, FileSize, HashAlgorithm};
 use antivirus_application::domain::scanning::ScanId;
 use antivirus_application::domain::signature::Signature;
 use antivirus_application::error::SignatureRepositoryError;
-use antivirus_application::ports::{ContentVerifier, EventPublisher, SignatureRepository};
+use antivirus_application::ports::{
+    ContentVerifier, DirectoryWalker, EventPublisher, FileContentReader, SignatureRepository,
+};
 use antivirus_application::use_cases::{AnalyzeFileUseCase, ScanDirectoryUseCase};
 use antivirus_detection::MagicBytesDetector;
 use antivirus_infrastructure::{
     InMemorySignatureRepository, SqliteSignatureRepository, StreamingHasher,
 };
-use antivirus_platform::{LinuxDirectoryWalker, LinuxFileReader};
+use antivirus_platform::current_platform;
 
 /// Taille maximale analysée par défaut : 256 Mio.
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
@@ -31,7 +33,7 @@ pub const DEFAULT_MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
 const EICAR_SHA256: &str = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
 
 pub type DefaultAnalyzer = AnalyzeFileUseCase<
-    LinuxFileReader,
+    Box<dyn FileContentReader>,
     MagicBytesDetector,
     StreamingHasher,
     Box<dyn SignatureRepository>,
@@ -71,7 +73,7 @@ pub fn open_signature_database(
 
 pub fn analyzer_with(signatures: Box<dyn SignatureRepository>) -> DefaultAnalyzer {
     AnalyzeFileUseCase::new(
-        LinuxFileReader,
+        current_platform().file_reader(),
         MagicBytesDetector,
         StreamingHasher,
         signatures,
@@ -86,13 +88,17 @@ pub fn default_analyzer() -> DefaultAnalyzer {
 pub fn scanner_with<P: EventPublisher>(
     signatures: Box<dyn SignatureRepository>,
     publisher: P,
-) -> ScanDirectoryUseCase<LinuxDirectoryWalker, DefaultAnalyzer, P> {
-    ScanDirectoryUseCase::new(LinuxDirectoryWalker, analyzer_with(signatures), publisher)
+) -> ScanDirectoryUseCase<Box<dyn DirectoryWalker>, DefaultAnalyzer, P> {
+    ScanDirectoryUseCase::new(
+        current_platform().directory_walker(),
+        analyzer_with(signatures),
+        publisher,
+    )
 }
 
 pub fn default_scanner<P: EventPublisher>(
     publisher: P,
-) -> ScanDirectoryUseCase<LinuxDirectoryWalker, DefaultAnalyzer, P> {
+) -> ScanDirectoryUseCase<Box<dyn DirectoryWalker>, DefaultAnalyzer, P> {
     scanner_with(builtin_repository(), publisher)
 }
 

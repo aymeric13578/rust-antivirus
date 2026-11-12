@@ -1,7 +1,6 @@
 mod directory_walker;
 mod file_reader;
+mod platform;
 mod random;
 
-pub use directory_walker::LinuxDirectoryWalker;
-pub use file_reader::LinuxFileReader;
-pub use random::LinuxRandom;
+pub use platform::LinuxPlatform;

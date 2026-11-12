@@ -33,3 +33,10 @@ impl OpenedFile {
 pub trait FileContentReader: Send + Sync {
     fn open(&self, path: &FilePath) -> Result<OpenedFile, FileAccessError>;
 }
+
+/// Permet de choisir l'implémentation à l'exécution (fournie par `PlatformFactory`).
+impl FileContentReader for Box<dyn FileContentReader> {
+    fn open(&self, path: &FilePath) -> Result<OpenedFile, FileAccessError> {
+        (**self).open(path)
+    }
+}

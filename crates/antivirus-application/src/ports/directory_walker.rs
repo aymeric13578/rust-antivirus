@@ -23,3 +23,14 @@ pub trait DirectoryWalker: Send + Sync {
     fn walk(&self, root: &FilePath, visit: &mut dyn FnMut(WalkItem))
     -> Result<(), FileAccessError>;
 }
+
+/// Permet de choisir l'implémentation à l'exécution (fournie par `PlatformFactory`).
+impl DirectoryWalker for Box<dyn DirectoryWalker> {
+    fn walk(
+        &self,
+        root: &FilePath,
+        visit: &mut dyn FnMut(WalkItem),
+    ) -> Result<(), FileAccessError> {
+        (**self).walk(root, visit)
+    }
+}

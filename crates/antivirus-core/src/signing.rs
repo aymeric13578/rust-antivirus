@@ -6,7 +6,7 @@ use std::path::Path;
 
 use antivirus_application::ports::{ContentVerifier, SecureRandom};
 use antivirus_infrastructure::MAX_INPUT_BYTES;
-use antivirus_platform::LinuxRandom;
+use antivirus_platform::current_platform;
 use antivirus_security::{
     Ed25519Signer, Ed25519Verifier, TrustedKey, parse_private_key, parse_trust_file,
     render_private_key, render_public_key,
@@ -117,7 +117,12 @@ pub fn generate_key_pair(
     private_path: &Path,
     public_path: &Path,
 ) -> Result<(), KeyToolError> {
-    generate_with(&LinuxRandom, key_id, private_path, public_path)
+    generate_with(
+        &*current_platform().secure_random(),
+        key_id,
+        private_path,
+        public_path,
+    )
 }
 
 /// Signe une liste et écrit le `.sig` (jamais d'écrasement). Rend l'identifiant de la clé.
