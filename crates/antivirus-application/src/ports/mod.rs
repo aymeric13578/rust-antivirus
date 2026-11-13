@@ -1,4 +1,5 @@
 mod content_verifier;
+mod detection_strategy;
 mod directory_walker;
 mod event_publisher;
 mod file_analyzer;
@@ -10,6 +11,7 @@ mod secure_random;
 mod signature_repository;
 
 pub use content_verifier::{ContentVerifier, VerificationError, VerifiedSignature};
+pub use detection_strategy::{DetectionStrategy, DetectionSubject};
 pub use directory_walker::{DirectoryWalker, WalkItem};
 pub use event_publisher::EventPublisher;
 pub use file_analyzer::FileAnalyzer;

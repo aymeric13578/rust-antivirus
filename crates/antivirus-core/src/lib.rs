@@ -17,10 +17,11 @@ use antivirus_application::domain::scanning::ScanId;
 use antivirus_application::domain::signature::Signature;
 use antivirus_application::error::SignatureRepositoryError;
 use antivirus_application::ports::{
-    ContentVerifier, DirectoryWalker, EventPublisher, FileContentReader, SignatureRepository,
+    ContentVerifier, DetectionStrategy, DirectoryWalker, EventPublisher, FileContentReader,
+    SignatureRepository,
 };
 use antivirus_application::use_cases::{AnalyzeFileUseCase, ScanDirectoryUseCase};
-use antivirus_detection::MagicBytesDetector;
+use antivirus_detection::{DetectionEngine, MagicBytesDetector, SignatureStrategy};
 use antivirus_infrastructure::{
     InMemorySignatureRepository, SqliteSignatureRepository, StreamingHasher,
 };
@@ -36,7 +37,7 @@ pub type DefaultAnalyzer = AnalyzeFileUseCase<
     Box<dyn FileContentReader>,
     MagicBytesDetector,
     StreamingHasher,
-    Box<dyn SignatureRepository>,
+    Box<dyn DetectionStrategy>,
 >;
 
 /// Signatures de test embarquées (jamais écrites en base : le code est la source de confiance).
@@ -71,12 +72,19 @@ pub fn open_signature_database(
     })
 }
 
+/// Le moteur de détection : c'est ici qu'on déclare les stratégies actives (ADR-018).
+fn detection_engine(signatures: Box<dyn SignatureRepository>) -> Box<dyn DetectionStrategy> {
+    let strategies: Vec<Box<dyn DetectionStrategy>> =
+        vec![Box::new(SignatureStrategy::new(signatures))];
+    Box::new(DetectionEngine::new(strategies).expect("au moins une stratégie est déclarée"))
+}
+
 pub fn analyzer_with(signatures: Box<dyn SignatureRepository>) -> DefaultAnalyzer {
     AnalyzeFileUseCase::new(
         current_platform().file_reader(),
         MagicBytesDetector,
         StreamingHasher,
-        signatures,
+        detection_engine(signatures),
         FileSize::new(DEFAULT_MAX_FILE_SIZE),
     )
 }

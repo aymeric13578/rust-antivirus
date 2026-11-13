@@ -2,7 +2,7 @@ fn main() {
     println!("==================================");
     println!("       RUST ANTIVIRUS ENGINE");
     println!("==================================");
-    println!("Platform: Linux");
-    println!("Architecture: x86_64");
+    println!("OS: {}", std::env::consts::OS);
+    println!("Architecture: {}", std::env::consts::ARCH);
     println!("Status: Initializing...");
 }

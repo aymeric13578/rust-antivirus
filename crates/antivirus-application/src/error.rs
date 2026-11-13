@@ -47,12 +47,33 @@ impl fmt::Display for SignatureRepositoryError {
 
 impl std::error::Error for SignatureRepositoryError {}
 
+/// Échec d'une stratégie de détection : l'analyse est incomplète.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetectionError {
+    Failed {
+        strategy: &'static str,
+        reason: String,
+    },
+}
+
+impl fmt::Display for DetectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Failed { strategy, reason } => {
+                write!(f, "stratégie « {strategy} » en échec : {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DetectionError {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnalysisError {
     InvalidPath(FilePathError),
     Access(FileAccessError),
     FileTooLarge { size: FileSize, limit: FileSize },
-    Signatures(SignatureRepositoryError),
+    Detection(DetectionError),
 }
 
 impl fmt::Display for AnalysisError {
@@ -63,7 +84,7 @@ impl fmt::Display for AnalysisError {
             Self::FileTooLarge { size, limit } => {
                 write!(f, "fichier trop volumineux : {size} (limite {limit})")
             }
-            Self::Signatures(e) => write!(f, "analyse incomplète : {e}"),
+            Self::Detection(e) => write!(f, "analyse incomplète : {e}"),
         }
     }
 }
@@ -73,7 +94,7 @@ impl std::error::Error for AnalysisError {
         match self {
             Self::InvalidPath(e) => Some(e),
             Self::Access(e) => Some(e),
-            Self::Signatures(e) => Some(e),
+            Self::Detection(e) => Some(e),
             Self::FileTooLarge { .. } => None,
         }
     }
@@ -91,9 +112,9 @@ impl From<FileAccessError> for AnalysisError {
     }
 }
 
-impl From<SignatureRepositoryError> for AnalysisError {
-    fn from(e: SignatureRepositoryError) -> Self {
-        Self::Signatures(e)
+impl From<DetectionError> for AnalysisError {
+    fn from(e: DetectionError) -> Self {
+        Self::Detection(e)
     }
 }
 

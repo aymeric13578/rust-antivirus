@@ -9,3 +9,8 @@ Statut : terminé
 ## Dettes
 - infrastructure utilise encore cfg(unix) pour les permissions.
 - compile_error! non testé sur une plateforme étrangère.
+
+## Correction
+Le test d'architecture (core et apps sans nom de plateforme) échouait à la clôture :
+apps/desktop affichait « Linux » en dur. Corrigé ensuite (std::env::consts).
+Total mesuré après correction, avec --no-fail-fast : 213 tests.

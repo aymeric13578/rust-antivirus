@@ -79,7 +79,7 @@ mod tests {
             extra.as_str(),
             esc.as_str(),
         ] {
-            let err = parse_trust_file(case).err().expect(case);
+            let err = parse_trust_file(case).expect_err(case);
             assert!(!err.to_string().contains('\u{1b}'));
         }
     }

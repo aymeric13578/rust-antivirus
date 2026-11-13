@@ -6,7 +6,8 @@ use antivirus_domain::file::{FileDigests, FilePath, FileSize, FileType};
 use crate::commands::AnalyzeFileCommand;
 use crate::error::{AnalysisError, FileAccessError};
 use crate::ports::{
-    FileAnalyzer, FileContentReader, FileHasher, FileTypeDetector, HEADER_LEN, SignatureRepository,
+    DetectionStrategy, DetectionSubject, FileAnalyzer, FileContentReader, FileHasher,
+    FileTypeDetector, HEADER_LEN,
 };
 
 /// Résultat de l'analyse d'un fichier.
@@ -23,24 +24,24 @@ pub struct AnalyzeFileUseCase<
     R: FileContentReader,
     D: FileTypeDetector,
     H: FileHasher,
-    S: SignatureRepository,
+    S: DetectionStrategy,
 > {
     reader: R,
     detector: D,
     hasher: H,
-    signatures: S,
+    detection: S,
     max_file_size: FileSize,
 }
 
-impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepository>
+impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrategy>
     AnalyzeFileUseCase<R, D, H, S>
 {
-    pub fn new(reader: R, detector: D, hasher: H, signatures: S, max_file_size: FileSize) -> Self {
+    pub fn new(reader: R, detector: D, hasher: H, detection: S, max_file_size: FileSize) -> Self {
         Self {
             reader,
             detector,
             hasher,
-            signatures,
+            detection,
             max_file_size,
         }
     }
@@ -75,9 +76,14 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepos
             });
         }
 
-        // Si la recherche échoue, l'analyse échoue : jamais de « non détecté » par défaut.
-        let found = self.signatures.find_by_hash(&hashed.digests.sha256)?;
-        let verdict = found.map_or(DetectionVerdict::NotDetected, |s| s.verdict());
+        // Si une stratégie échoue, l'analyse échoue : jamais de « non détecté » par défaut.
+        let subject = DetectionSubject {
+            path: &path,
+            size,
+            file_type,
+            digests: &hashed.digests,
+        };
+        let verdict = self.detection.inspect(&subject)?;
         match &verdict {
             DetectionVerdict::Detected { threat_name, score } => {
                 tracing::warn!(%path, threat = %threat_name, score = score.value(), "menace détectée");
@@ -95,7 +101,7 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepos
     }
 }
 
-impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: SignatureRepository> FileAnalyzer
+impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrategy> FileAnalyzer
     for AnalyzeFileUseCase<R, D, H, S>
 {
     fn analyze(&self, command: AnalyzeFileCommand) -> Result<FileAnalysis, AnalysisError> {
@@ -121,11 +127,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use antivirus_domain::detection::ThreatScore;
-    use antivirus_domain::file::{FileHash, FilePathError, HashAlgorithm};
-    use antivirus_domain::signature::Signature;
+    use antivirus_domain::file::FilePathError;
 
     use super::*;
-    use crate::error::SignatureRepositoryError;
+    use crate::error::DetectionError;
     use crate::ports::{HashedContent, OpenedFile};
 
     /// Faux lecteur en mémoire : aucun accès disque.
@@ -203,43 +208,41 @@ mod tests {
         }
     }
 
-    /// Faux dépôt : réponse fixe, et mémorise les empreintes demandées.
+    /// Fausse stratégie : réponse fixe, et mémorise ce qu'elle a reçu.
     #[derive(Clone)]
-    struct StubRepo {
-        answer: Result<Option<Signature>, SignatureRepositoryError>,
-        queried: Arc<Mutex<Vec<FileHash>>>,
+    struct StubStrategy {
+        answer: Result<DetectionVerdict, DetectionError>,
+        seen: Arc<Mutex<Vec<(FileType, FileDigests)>>>,
     }
 
-    impl StubRepo {
-        fn with(answer: Result<Option<Signature>, SignatureRepositoryError>) -> Self {
+    impl StubStrategy {
+        fn with(answer: Result<DetectionVerdict, DetectionError>) -> Self {
             Self {
                 answer,
-                queried: Arc::default(),
+                seen: Arc::default(),
             }
         }
 
         fn none() -> Self {
-            Self::with(Ok(None))
+            Self::with(Ok(DetectionVerdict::NotDetected))
         }
     }
 
-    impl SignatureRepository for StubRepo {
-        fn find_by_hash(
+    impl DetectionStrategy for StubStrategy {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+
+        fn inspect(
             &self,
-            hash: &FileHash,
-        ) -> Result<Option<Signature>, SignatureRepositoryError> {
-            self.queried.lock().unwrap().push(hash.clone());
+            subject: &DetectionSubject<'_>,
+        ) -> Result<DetectionVerdict, DetectionError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((subject.file_type, subject.digests.clone()));
             self.answer.clone()
         }
-    }
-
-    fn threat_signature() -> Signature {
-        Signature::new(
-            FileHash::from_digest(HashAlgorithm::Sha256, [1; 32]),
-            "Test.Threat",
-            ThreatScore::new(90).unwrap(),
-        )
-        .unwrap()
     }
 
     fn command(path: &str) -> AnalyzeFileCommand {
@@ -251,12 +254,12 @@ mod tests {
     fn use_case(
         reader: FakeReader,
         limit: u64,
-    ) -> AnalyzeFileUseCase<FakeReader, StubDetector, RecordingHasher, StubRepo> {
+    ) -> AnalyzeFileUseCase<FakeReader, StubDetector, RecordingHasher, StubStrategy> {
         AnalyzeFileUseCase::new(
             reader,
             StubDetector(FileType::Unknown),
             RecordingHasher::default(),
-            StubRepo::none(),
+            StubStrategy::none(),
             FileSize::new(limit),
         )
     }
@@ -323,7 +326,7 @@ mod tests {
             FakeReader::with("/a.bin", Ok(vec![1, 2, 3])),
             StubDetector(FileType::Elf),
             RecordingHasher::default(),
-            StubRepo::none(),
+            StubStrategy::none(),
             FileSize::new(100),
         );
         assert_eq!(
@@ -339,7 +342,7 @@ mod tests {
             FakeReader::with("/big.bin", Ok(vec![0; 2000])),
             ProbeDetector(Arc::clone(&seen)),
             RecordingHasher::default(),
-            StubRepo::none(),
+            StubStrategy::none(),
             FileSize::new(10_000),
         );
         uc.execute(command("/big.bin")).unwrap();
@@ -353,7 +356,7 @@ mod tests {
             FakeReader::with("/empty", Ok(vec![])),
             ProbeDetector(Arc::clone(&seen)),
             RecordingHasher::default(),
-            StubRepo::none(),
+            StubStrategy::none(),
             FileSize::new(100),
         );
         uc.execute(command("/empty")).unwrap();
@@ -368,7 +371,7 @@ mod tests {
             FakeReader::with("/f", Ok(content.clone())),
             StubDetector(FileType::Unknown),
             hasher.clone(),
-            StubRepo::none(),
+            StubStrategy::none(),
             FileSize::new(10_000),
         );
         uc.execute(command("/f")).unwrap();
@@ -397,21 +400,19 @@ mod tests {
     }
 
     #[test]
-    fn matching_signature_gives_detected_verdict() {
+    fn detected_verdict_from_the_strategy_is_returned() {
+        let verdict = DetectionVerdict::Detected {
+            threat_name: "Test.Threat".into(),
+            score: ThreatScore::new(90).unwrap(),
+        };
         let uc = AnalyzeFileUseCase::new(
             FakeReader::with("/bad", Ok(vec![0; 5])),
             StubDetector(FileType::Unknown),
             RecordingHasher::default(),
-            StubRepo::with(Ok(Some(threat_signature()))),
+            StubStrategy::with(Ok(verdict.clone())),
             FileSize::new(100),
         );
-        assert_eq!(
-            uc.execute(command("/bad")).unwrap().verdict,
-            DetectionVerdict::Detected {
-                threat_name: "Test.Threat".into(),
-                score: ThreatScore::new(90).unwrap()
-            }
-        );
+        assert_eq!(uc.execute(command("/bad")).unwrap().verdict, verdict);
     }
 
     #[test]
@@ -424,38 +425,38 @@ mod tests {
     }
 
     #[test]
-    fn repository_failure_makes_the_analysis_fail() {
+    fn strategy_failure_makes_the_analysis_fail() {
+        let failure = DetectionError::Failed {
+            strategy: "stub",
+            reason: "base corrompue".into(),
+        };
         let uc = AnalyzeFileUseCase::new(
             FakeReader::with("/a", Ok(vec![0; 5])),
             StubDetector(FileType::Unknown),
             RecordingHasher::default(),
-            StubRepo::with(Err(SignatureRepositoryError::Unavailable(
-                "base corrompue".into(),
-            ))),
+            StubStrategy::with(Err(failure.clone())),
             FileSize::new(100),
         );
         assert_eq!(
             uc.execute(command("/a")),
-            Err(AnalysisError::Signatures(
-                SignatureRepositoryError::Unavailable("base corrompue".into())
-            ))
+            Err(AnalysisError::Detection(failure))
         );
     }
 
     #[test]
-    fn repository_is_queried_with_the_sha256() {
-        let repo = StubRepo::none();
+    fn strategy_receives_the_type_and_the_digests() {
+        let strategy = StubStrategy::none();
         let uc = AnalyzeFileUseCase::new(
             FakeReader::with("/a", Ok(vec![0; 5])),
-            StubDetector(FileType::Unknown),
+            StubDetector(FileType::Elf),
             RecordingHasher::default(),
-            repo.clone(),
+            strategy.clone(),
             FileSize::new(100),
         );
         uc.execute(command("/a")).unwrap();
         assert_eq!(
-            *repo.queried.lock().unwrap(),
-            vec![FileHash::from_digest(HashAlgorithm::Sha256, [1; 32])]
+            *strategy.seen.lock().unwrap(),
+            vec![(FileType::Elf, FileDigests::from_raw([1; 32], [2; 32]))]
         );
     }
 }
