@@ -2,6 +2,7 @@ mod content_verifier;
 mod detection_strategy;
 mod directory_walker;
 mod event_publisher;
+mod executable_format_parser;
 mod file_analyzer;
 mod file_content_reader;
 mod file_hasher;
@@ -14,6 +15,7 @@ pub use content_verifier::{ContentVerifier, VerificationError, VerifiedSignature
 pub use detection_strategy::{DetectionStrategy, DetectionSubject};
 pub use directory_walker::{DirectoryWalker, WalkItem};
 pub use event_publisher::EventPublisher;
+pub use executable_format_parser::{ExecutableFormatParser, ParseError};
 pub use file_analyzer::FileAnalyzer;
 pub use file_content_reader::{FileContentReader, OpenedFile};
 pub use file_hasher::{FileHasher, HashedContent};
