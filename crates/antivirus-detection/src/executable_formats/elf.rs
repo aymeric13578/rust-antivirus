@@ -12,6 +12,14 @@ const MAX_SECTIONS: u16 = 4096;
 const MAX_NAME_LEN: usize = 64;
 /// Indices de section réservés (dont SHN_XINDEX) : le nom des sections n'est pas lu.
 const SHN_LORESERVE: u16 = 0xff00;
+const SHF_WRITE: u64 = 1;
+const SHF_ALLOC: u64 = 2;
+const SHF_EXECINSTR: u64 = 4;
+
+/// Un drapeau ne compte que pour une section chargée en mémoire.
+fn loaded_with(flags: u64, bit: u64) -> bool {
+    flags & SHF_ALLOC != 0 && flags & bit != 0
+}
 
 /// Parseur ELF (32 et 64 bits, little et big endian). Voir ADR-020.
 #[derive(Debug, Default, Clone, Copy)]
@@ -154,6 +162,8 @@ fn read_sections(
             name: section_name(strtab, s.name_offset),
             kind: s.kind,
             flags: s.flags,
+            writable: loaded_with(s.flags, SHF_WRITE),
+            executable: loaded_with(s.flags, SHF_EXECINSTR),
             offset: s.offset,
             size: s.size,
         })
@@ -529,5 +539,38 @@ mod tests {
             };
             let _ = ElfParser.parse(&data[..end]);
         }
+    }
+
+    #[test]
+    fn writable_and_executable_only_count_for_loaded_sections() {
+        let data = build(
+            true,
+            false,
+            62,
+            0,
+            &[
+                (".wx", 1, 7, 0, 0),
+                (".w", 1, 3, 0, 0),
+                (".x", 1, 6, 0, 0),
+                (".notloaded", 1, 5, 0, 0),
+            ],
+        );
+        let info = ElfParser.parse(&data).unwrap();
+        let flags: Vec<(bool, bool)> = info
+            .sections
+            .iter()
+            .map(|s| (s.writable, s.executable))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                (false, false),
+                (true, true),
+                (true, false),
+                (false, true),
+                (false, false),
+                (false, false)
+            ]
+        );
     }
 }

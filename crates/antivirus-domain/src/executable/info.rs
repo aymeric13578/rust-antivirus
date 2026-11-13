@@ -37,6 +37,10 @@ pub struct ExecutableSection {
     pub flags: u64,
     pub offset: u64,
     pub size: u64,
+    /// Section écrivable une fois chargée en mémoire (posé par le parseur du format).
+    pub writable: bool,
+    /// Section exécutable une fois chargée en mémoire (posé par le parseur du format).
+    pub executable: bool,
 }
 
 /// Description d'un exécutable, indépendante du format. Aucun verdict ici.
