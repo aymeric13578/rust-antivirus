@@ -10,6 +10,17 @@ use crate::ports::{
     FileTypeDetector, HEADER_LEN,
 };
 
+/// Taille maximale d'un fichier dont le contenu est donné aux stratégies (voir ADR-019).
+pub const MAX_CONTENT_ANALYSIS_SIZE: u64 = 64 * 1024 * 1024;
+
+/// Les stratégies de contenu ont-elles pu s'exécuter ?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentAnalysis {
+    Performed,
+    /// Fichier trop gros : seules les empreintes ont été examinées.
+    SkippedTooLarge,
+}
+
 /// Résultat de l'analyse d'un fichier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileAnalysis {
@@ -18,6 +29,7 @@ pub struct FileAnalysis {
     pub file_type: FileType,
     pub digests: FileDigests,
     pub verdict: DetectionVerdict,
+    pub content_analysis: ContentAnalysis,
 }
 
 pub struct AnalyzeFileUseCase<
@@ -31,6 +43,7 @@ pub struct AnalyzeFileUseCase<
     hasher: H,
     detection: S,
     max_file_size: FileSize,
+    content_limit: FileSize,
 }
 
 impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrategy>
@@ -43,7 +56,20 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrat
             hasher,
             detection,
             max_file_size,
+            content_limit: FileSize::new(MAX_CONTENT_ANALYSIS_SIZE),
         }
+    }
+
+    /// Change la limite au-delà de laquelle le contenu n'est pas donné aux stratégies.
+    #[must_use]
+    pub fn with_content_limit(mut self, limit: FileSize) -> Self {
+        self.content_limit = limit;
+        self
+    }
+
+    /// Jamais plus grande que la taille maximale d'analyse.
+    fn effective_content_limit(&self) -> u64 {
+        self.content_limit.bytes().min(self.max_file_size.bytes())
     }
 
     pub fn execute(&self, command: AnalyzeFileCommand) -> Result<FileAnalysis, AnalysisError> {
@@ -58,15 +84,34 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrat
             });
         }
 
+        // Lecture unique d'un préfixe : tout le fichier s'il tient dans la limite
+        // (+1 octet pour détecter un fichier qui a grossi), sinon seulement l'en-tête.
+        let content_limit = self.effective_content_limit();
+        let wants_content = size.bytes() <= content_limit;
+        let prefix_len = if wants_content {
+            content_limit.saturating_add(1)
+        } else {
+            HEADER_LEN as u64
+        };
+        let capacity = size.bytes().saturating_add(1).min(prefix_len);
+        let mut prefix = Vec::with_capacity(usize::try_from(capacity).unwrap_or(HEADER_LEN));
         let mut content = opened.into_content();
-        let header = read_header(&mut content)?;
-        let file_type = self.detector.detect(&header);
+        content
+            .by_ref()
+            .take(prefix_len)
+            .read_to_end(&mut prefix)
+            .map_err(|e| FileAccessError::Io(e.to_string()))?;
+
+        let in_memory = wants_content && prefix.len() as u64 <= content_limit;
+        let file_type = self
+            .detector
+            .detect(&prefix[..prefix.len().min(HEADER_LEN)]);
         tracing::debug!(%path, size = size.bytes(), file_type = file_type.name(), "format identifié");
 
-        // En-tête déjà lu + reste du flux : le fichier n'est ouvert qu'une fois.
+        // Préfixe déjà lu + reste du flux : le fichier n'est ouvert qu'une fois.
         // Lecture bornée à limite + 1 : un fichier qui grossit pendant la lecture est détecté.
         let read_limit = self.max_file_size.bytes().saturating_add(1);
-        let mut stream = Cursor::new(header).chain(content).take(read_limit);
+        let mut stream = Cursor::new(&prefix[..]).chain(content).take(read_limit);
         let hashed = self.hasher.hash(&mut stream)?;
 
         if hashed.bytes_read > self.max_file_size.bytes() {
@@ -76,12 +121,20 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrat
             });
         }
 
+        let content_analysis = if in_memory {
+            ContentAnalysis::Performed
+        } else {
+            tracing::info!(%path, "analyse de contenu non effectuée : fichier trop gros");
+            ContentAnalysis::SkippedTooLarge
+        };
+
         // Si une stratégie échoue, l'analyse échoue : jamais de « non détecté » par défaut.
         let subject = DetectionSubject {
             path: &path,
             size,
             file_type,
             digests: &hashed.digests,
+            content: in_memory.then_some(&prefix[..]),
         };
         let verdict = self.detection.inspect(&subject)?;
         match &verdict {
@@ -97,6 +150,7 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrat
             file_type,
             digests: hashed.digests,
             verdict,
+            content_analysis,
         })
     }
 }
@@ -107,16 +161,6 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrat
     fn analyze(&self, command: AnalyzeFileCommand) -> Result<FileAnalysis, AnalysisError> {
         self.execute(command)
     }
-}
-
-/// Lit au plus `HEADER_LEN` octets, jamais plus.
-fn read_header<C: Read>(content: C) -> Result<Vec<u8>, FileAccessError> {
-    let mut header = Vec::with_capacity(HEADER_LEN);
-    content
-        .take(HEADER_LEN as u64)
-        .read_to_end(&mut header)
-        .map_err(|e| FileAccessError::Io(e.to_string()))?;
-    Ok(header)
 }
 
 #[cfg(test)]
@@ -458,5 +502,95 @@ mod tests {
             *strategy.seen.lock().unwrap(),
             vec![(FileType::Elf, FileDigests::from_raw([1; 32], [2; 32]))]
         );
+    }
+
+    /// Stratégie qui mémorise le contenu reçu.
+    #[derive(Clone, Default)]
+    struct ContentProbe {
+        seen: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
+    }
+
+    impl DetectionStrategy for ContentProbe {
+        fn name(&self) -> &'static str {
+            "probe"
+        }
+
+        fn inspect(
+            &self,
+            subject: &DetectionSubject<'_>,
+        ) -> Result<DetectionVerdict, DetectionError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(subject.content.map(<[u8]>::to_vec));
+            Ok(DetectionVerdict::NotDetected)
+        }
+    }
+
+    fn content_case(
+        reader: FakeReader,
+        content_limit: u64,
+        max: u64,
+    ) -> (
+        AnalyzeFileUseCase<FakeReader, StubDetector, RecordingHasher, ContentProbe>,
+        ContentProbe,
+        RecordingHasher,
+    ) {
+        let probe = ContentProbe::default();
+        let hasher = RecordingHasher::default();
+        let uc = AnalyzeFileUseCase::new(
+            reader,
+            StubDetector(FileType::Unknown),
+            hasher.clone(),
+            probe.clone(),
+            FileSize::new(max),
+        )
+        .with_content_limit(FileSize::new(content_limit));
+        (uc, probe, hasher)
+    }
+
+    fn sample(len: u32) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn strategies_receive_the_whole_content_under_the_limit() {
+        let data = sample(1000);
+        let (uc, probe, _) = content_case(FakeReader::with("/f", Ok(data.clone())), 5000, 10_000);
+        let result = uc.execute(command("/f")).unwrap();
+        assert_eq!(result.content_analysis, ContentAnalysis::Performed);
+        assert_eq!(*probe.seen.lock().unwrap(), vec![Some(data)]);
+    }
+
+    #[test]
+    fn a_file_exactly_at_the_content_limit_is_analyzed() {
+        let data = sample(100);
+        let (uc, probe, _) = content_case(FakeReader::with("/f", Ok(data.clone())), 100, 10_000);
+        let result = uc.execute(command("/f")).unwrap();
+        assert_eq!(result.content_analysis, ContentAnalysis::Performed);
+        assert_eq!(*probe.seen.lock().unwrap(), vec![Some(data)]);
+    }
+
+    #[test]
+    fn a_file_one_byte_over_the_limit_is_hashed_but_not_given_to_strategies() {
+        let data = sample(101);
+        let (uc, probe, hasher) =
+            content_case(FakeReader::with("/f", Ok(data.clone())), 100, 10_000);
+        let result = uc.execute(command("/f")).unwrap();
+        assert_eq!(result.content_analysis, ContentAnalysis::SkippedTooLarge);
+        assert_eq!(*probe.seen.lock().unwrap(), vec![None]);
+        assert_eq!(*hasher.seen.lock().unwrap(), data);
+    }
+
+    #[test]
+    fn a_file_that_grows_beyond_the_limit_while_read_falls_back_to_streaming() {
+        // Le descripteur annonce 10 octets, le contenu en fait 200 (limite de contenu : 100).
+        let data = sample(200);
+        let reader = FakeReader::with("/f", Ok(data.clone())).lying_about_size(10);
+        let (uc, probe, hasher) = content_case(reader, 100, 1000);
+        let result = uc.execute(command("/f")).unwrap();
+        assert_eq!(result.content_analysis, ContentAnalysis::SkippedTooLarge);
+        assert_eq!(*probe.seen.lock().unwrap(), vec![None]);
+        assert_eq!(*hasher.seen.lock().unwrap(), data);
     }
 }

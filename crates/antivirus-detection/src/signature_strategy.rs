@@ -86,6 +86,7 @@ mod tests {
             size: FileSize::new(1),
             file_type: FileType::Unknown,
             digests: &digests,
+            content: None,
         })
     }
 

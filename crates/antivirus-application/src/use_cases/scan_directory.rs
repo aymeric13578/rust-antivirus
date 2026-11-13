@@ -150,6 +150,7 @@ mod tests {
             file_type: FileType::Unknown,
             digests: FileDigests::from_raw([0; 32], [0; 32]),
             verdict,
+            content_analysis: crate::use_cases::ContentAnalysis::Performed,
         }
     }
 

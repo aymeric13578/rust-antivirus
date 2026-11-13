@@ -9,7 +9,7 @@ use antivirus_core::application::domain::detection::{DetectionVerdict, ThreatSco
 use antivirus_core::application::domain::file::FilePath;
 use antivirus_core::application::domain::scanning::{ScanCounters, ScanEvent};
 use antivirus_core::application::ports::{EventPublisher, SignatureRepository};
-use antivirus_core::application::use_cases::{FileAnalysis, ScanReport};
+use antivirus_core::application::use_cases::{ContentAnalysis, FileAnalysis, ScanReport};
 use antivirus_core::{
     ImportReport, analyzer_with, build_verifier, builtin_repository, generate_key_pair,
     import_signature_file, new_scan_id, open_signature_database, scanner_with, sign_list_file,
@@ -337,6 +337,17 @@ impl EventPublisher for CliPublisher {
 }
 
 fn render(a: &FileAnalysis) -> String {
+    let mut text = render_base(a);
+    if a.content_analysis == ContentAnalysis::SkippedTooLarge {
+        text.push_str(
+            "\nAvertissement : analyse de contenu non effectuée (fichier trop gros) ; \
+             seules les empreintes ont été examinées",
+        );
+    }
+    text
+}
+
+fn render_base(a: &FileAnalysis) -> String {
     let verdict = match &a.verdict {
         DetectionVerdict::Detected { threat_name, score } => {
             format!(
@@ -440,6 +451,7 @@ mod tests {
             file_type: FileType::Unknown,
             digests: FileDigests::from_raw([0; 32], [0; 32]),
             verdict,
+            content_analysis: ContentAnalysis::Performed,
         }
     }
 
@@ -657,5 +669,15 @@ mod tests {
         assert_eq!(import_exit_status(&partial), 3);
         assert!(render_import(&partial, Path::new("/s.db")).contains("partiel"));
         assert_eq!(import_exit_status(&import_report(10, 0, 0)), 0);
+    }
+
+    #[test]
+    fn skipped_content_analysis_is_reported() {
+        let skipped = FileAnalysis {
+            content_analysis: ContentAnalysis::SkippedTooLarge,
+            ..analysis(DetectionVerdict::NotDetected)
+        };
+        assert!(render(&skipped).contains("analyse de contenu non effectuée"));
+        assert!(!render(&analysis(DetectionVerdict::NotDetected)).contains("Avertissement"));
     }
 }

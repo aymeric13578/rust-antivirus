@@ -10,6 +10,8 @@ pub struct DetectionSubject<'a> {
     pub size: FileSize,
     pub file_type: FileType,
     pub digests: &'a FileDigests,
+    /// Contenu complet du fichier, ou `None` s'il dépasse la limite d'analyse de contenu (ADR-019).
+    pub content: Option<&'a [u8]>,
 }
 
 /// Port (Strategy) : une façon de détecter une menace (signatures, YARA, heuristiques…).
