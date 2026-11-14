@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use antivirus_core::application::commands::{AnalyzeFileCommand, ScanDirectoryCommand};
-use antivirus_core::application::domain::detection::{DetectionVerdict, ThreatScore};
+use antivirus_core::application::domain::detection::{DetectionVerdict, Severity, ThreatScore};
 use antivirus_core::application::domain::file::FilePath;
 use antivirus_core::application::domain::scanning::{ScanCounters, ScanEvent};
 use antivirus_core::application::ports::{EventPublisher, SignatureRepository};
@@ -20,7 +20,8 @@ const USAGE: &str = "usage : antivirus-cli analyze [--db <base>] [--trust <confi
                      \x20       antivirus-cli scan [--db <base>] [--trust <confiance>] <dossier>\n\
                      \x20       antivirus-cli import-db [--trust <confiance>] <base> <liste> <liste.sig>\n\
                      \x20       antivirus-cli gen-key <id> <clé-privée> <clé-publique>\n\
-                     \x20       antivirus-cli sign-list <clé-privée> <liste> <liste.sig>";
+                     \x20       antivirus-cli sign-list <clé-privée> <liste> <liste.sig>\n\
+                     codes de sortie : 0 rien détecté, 1 menace, 2 erreur, 3 analyse incomplète, 4 suspect";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
@@ -184,11 +185,7 @@ fn analyze(db: Option<PathBuf>, trust: Option<PathBuf>, path: PathBuf) -> ExitCo
     match analyzer_with(signatures).execute(AnalyzeFileCommand { path }) {
         Ok(analysis) => {
             println!("{}", render(&analysis));
-            if analysis.verdict.is_detected() {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
+            ExitCode::from(analyze_exit_status(&analysis.verdict))
         }
         Err(e) => fail(e),
     }
@@ -206,8 +203,9 @@ fn scan(db: Option<PathBuf>, trust: Option<PathBuf>, root: PathBuf) -> ExitCode 
         root,
     }) {
         Ok(report) => {
-            println!("{}", render_scan(&report, &publisher.take_threats()));
-            ExitCode::from(exit_status(report.scan.counters()))
+            let threats = publisher.take_threats();
+            println!("{}", render_scan(&report, &threats));
+            ExitCode::from(scan_exit_status(report.scan.counters(), &threats))
         }
         Err(e) => fail(e),
     }
@@ -261,10 +259,21 @@ fn sign_list(private: &Path, list: &Path, signature: &Path) -> ExitCode {
     }
 }
 
-/// 1 : menace ; 3 : aucune détection mais analyse incomplète ; 0 : aucune détection.
-fn exit_status(counters: ScanCounters) -> u8 {
-    if counters.detected > 0 {
+/// 1 : menace ; 4 : suspect ; 0 : aucune détection.
+fn analyze_exit_status(verdict: &DetectionVerdict) -> u8 {
+    match verdict.severity() {
+        Some(Severity::Malicious) => 1,
+        Some(Severity::Suspicious) => 4,
+        None => 0,
+    }
+}
+
+/// 1 : menace ; 4 : suspects seulement ; 3 : aucune détection mais analyse incomplète ; 0 : rien.
+fn scan_exit_status(counters: ScanCounters, threats: &[Threat]) -> u8 {
+    if threats.iter().any(|t| t.severity() == Severity::Malicious) {
         1
+    } else if !threats.is_empty() {
+        4
     } else if counters.failed > 0 {
         3
     } else {
@@ -283,7 +292,13 @@ struct Threat {
     score: ThreatScore,
 }
 
-/// Reçoit les événements : journalise la progression et retient les menaces.
+impl Threat {
+    fn severity(&self) -> Severity {
+        Severity::from_score(self.score)
+    }
+}
+
+/// Reçoit les événements : journalise la progression et retient les détections.
 #[derive(Clone, Default)]
 struct CliPublisher {
     threats: Arc<Mutex<Vec<Threat>>>,
@@ -302,7 +317,7 @@ impl EventPublisher for CliPublisher {
                 tracing::info!(%scan_id, %root, "scan démarré");
             }
             ScanEvent::FileAnalyzed { path, .. } => tracing::debug!(%path, "fichier analysé"),
-            // La menace est déjà journalisée par l'analyseur : on la retient pour le rapport.
+            // La détection est déjà journalisée par l'analyseur : on la retient pour le rapport.
             ScanEvent::ThreatDetected {
                 path,
                 threat_name,
@@ -336,6 +351,27 @@ impl EventPublisher for CliPublisher {
     }
 }
 
+fn render_verdict(verdict: &DetectionVerdict) -> String {
+    match verdict {
+        DetectionVerdict::Detected { threat_name, score } => match Severity::from_score(*score) {
+            Severity::Malicious => {
+                format!(
+                    "MENACE DÉTECTÉE : {threat_name} (score {}/100)",
+                    score.value()
+                )
+            }
+            Severity::Suspicious => format!(
+                "SUSPECT : {threat_name} (score {}/100) ; indice de comportement suspect, \
+                 pas une menace confirmée",
+                score.value()
+            ),
+        },
+        DetectionVerdict::NotDetected => {
+            "Aucune détection (cela ne garantit pas que le fichier soit sûr)".to_string()
+        }
+    }
+}
+
 fn render(a: &FileAnalysis) -> String {
     let mut text = render_base(a);
     if a.content_analysis == ContentAnalysis::SkippedTooLarge {
@@ -348,29 +384,24 @@ fn render(a: &FileAnalysis) -> String {
 }
 
 fn render_base(a: &FileAnalysis) -> String {
-    let verdict = match &a.verdict {
-        DetectionVerdict::Detected { threat_name, score } => {
-            format!(
-                "MENACE DÉTECTÉE : {threat_name} (score {}/100)",
-                score.value()
-            )
-        }
-        DetectionVerdict::NotDetected => {
-            "Aucune détection (cela ne garantit pas que le fichier soit sûr)".to_string()
-        }
-    };
     format!(
-        "Fichier : {}\nTaille  : {}\nFormat  : {}\nSHA-256 : {}\nBLAKE3  : {}\nVerdict : {verdict}",
+        "Fichier : {}\nTaille  : {}\nFormat  : {}\nSHA-256 : {}\nBLAKE3  : {}\nVerdict : {}",
         a.path,
         a.size,
         a.file_type.name(),
         a.digests.sha256.to_hex(),
         a.digests.blake3.to_hex(),
+        render_verdict(&a.verdict),
     )
 }
 
 fn render_scan(report: &ScanReport, threats: &[Threat]) -> String {
     let c = report.scan.counters();
+    let malicious = threats
+        .iter()
+        .filter(|t| t.severity() == Severity::Malicious)
+        .count();
+    let suspicious = threats.len() - malicious;
     let mut lines = vec![
         format!("Dossier               : {}", report.scan.root()),
         format!("Fichiers analysés     : {}", c.analyzed),
@@ -378,8 +409,12 @@ fn render_scan(report: &ScanReport, threats: &[Threat]) -> String {
         format!("Éléments non analysés : {}", c.failed),
     ];
     for t in threats {
+        let label = match t.severity() {
+            Severity::Malicious => "MENACE",
+            Severity::Suspicious => "SUSPECT",
+        };
         lines.push(format!(
-            "  MENACE : {} -> {} (score {}/100)",
+            "  {label} : {} -> {} (score {}/100)",
             t.path,
             t.name,
             t.score.value()
@@ -392,8 +427,13 @@ fn render_scan(report: &ScanReport, threats: &[Threat]) -> String {
     if hidden > 0 {
         lines.push(format!("  … et {hidden} autres non analysés"));
     }
-    lines.push(if c.detected > 0 {
-        format!("Bilan : {} menace(s) détectée(s)", c.detected)
+
+    let mut bilan = if malicious > 0 && suspicious > 0 {
+        format!("Bilan : {malicious} menace(s) détectée(s) et {suspicious} élément(s) suspect(s)")
+    } else if malicious > 0 {
+        format!("Bilan : {malicious} menace(s) détectée(s)")
+    } else if suspicious > 0 {
+        format!("Bilan : aucune menace confirmée, {suspicious} élément(s) suspect(s) à examiner")
     } else if c.failed > 0 {
         format!(
             "Bilan : aucune détection, mais analyse incomplète ({} non analysé(s))",
@@ -401,7 +441,14 @@ fn render_scan(report: &ScanReport, threats: &[Threat]) -> String {
         )
     } else {
         "Bilan : aucune détection (cela ne garantit pas que les fichiers soient sûrs)".to_string()
-    });
+    };
+    if !threats.is_empty() && c.failed > 0 {
+        bilan.push_str(&format!(
+            " ; analyse incomplète ({} non analysé(s))",
+            c.failed
+        ));
+    }
+    lines.push(bilan);
     lines.join("\n")
 }
 
@@ -452,6 +499,21 @@ mod tests {
             digests: FileDigests::from_raw([0; 32], [0; 32]),
             verdict,
             content_analysis: ContentAnalysis::Performed,
+        }
+    }
+
+    fn detected(score: u8) -> DetectionVerdict {
+        DetectionVerdict::Detected {
+            threat_name: "Test.Name".into(),
+            score: ThreatScore::new(score).unwrap(),
+        }
+    }
+
+    fn threat(score: u8) -> Threat {
+        Threat {
+            path: FilePath::new("/a").unwrap(),
+            name: "Test.Name".into(),
+            score: ThreatScore::new(score).unwrap(),
         }
     }
 
@@ -506,6 +568,21 @@ mod tests {
     }
 
     #[test]
+    fn a_suspicious_verdict_is_never_called_a_threat() {
+        let text = render(&analysis(detected(40)));
+        assert!(text.contains("SUSPECT"));
+        assert!(text.contains("pas une menace confirmée"));
+        assert!(!text.contains("MENACE DÉTECTÉE"));
+    }
+
+    #[test]
+    fn a_malicious_verdict_is_called_a_threat() {
+        let text = render(&analysis(detected(100)));
+        assert!(text.contains("MENACE DÉTECTÉE"));
+        assert!(!text.contains("SUSPECT"));
+    }
+
+    #[test]
     fn scan_without_detection_never_claims_safety() {
         let text = render_scan(&report(3, 0, 0), &[]);
         assert!(text.contains("ne garantit pas"));
@@ -527,16 +604,48 @@ mod tests {
     }
 
     #[test]
-    fn exit_status_priorities() {
+    fn scan_report_separates_threats_from_suspects() {
+        let text = render_scan(&report(3, 0, 0), &[threat(100), threat(40)]);
+        assert!(text.contains("MENACE : /a"));
+        assert!(text.contains("SUSPECT : /a"));
+        assert!(text.contains("1 menace(s) détectée(s) et 1 élément(s) suspect(s)"));
+    }
+
+    #[test]
+    fn suspects_only_do_not_claim_a_confirmed_threat_nor_safety() {
+        let text = render_scan(&report(3, 0, 0), &[threat(40)]);
+        assert!(text.contains("aucune menace confirmée"));
+        assert!(!text.contains("menace(s) détectée(s)"));
+        assert!(!text.contains("ne garantit pas"));
+    }
+
+    #[test]
+    fn a_detection_does_not_hide_an_incomplete_scan() {
+        let text = render_scan(&report(3, 2, 2), &[threat(40)]);
+        assert!(text.contains("suspect"));
+        assert!(text.contains("analyse incomplète (2 non analysé(s))"));
+    }
+
+    #[test]
+    fn analyze_exit_status_follows_the_severity() {
+        assert_eq!(analyze_exit_status(&DetectionVerdict::NotDetected), 0);
+        assert_eq!(analyze_exit_status(&detected(40)), 4);
+        assert_eq!(analyze_exit_status(&detected(100)), 1);
+    }
+
+    #[test]
+    fn scan_exit_status_priorities() {
         let c = |detected, failed| ScanCounters {
             analyzed: 1,
             detected,
             failed,
         };
-        assert_eq!(exit_status(c(0, 0)), 0);
-        assert_eq!(exit_status(c(0, 2)), 3);
-        assert_eq!(exit_status(c(1, 0)), 1);
-        assert_eq!(exit_status(c(1, 5)), 1);
+        assert_eq!(scan_exit_status(c(0, 0), &[]), 0);
+        assert_eq!(scan_exit_status(c(0, 2), &[]), 3);
+        assert_eq!(scan_exit_status(c(1, 0), &[threat(40)]), 4);
+        assert_eq!(scan_exit_status(c(1, 5), &[threat(40)]), 4);
+        assert_eq!(scan_exit_status(c(2, 0), &[threat(40), threat(100)]), 1);
+        assert_eq!(scan_exit_status(c(1, 5), &[threat(100)]), 1);
     }
 
     #[test]

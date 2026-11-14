@@ -74,8 +74,14 @@ pub fn open_signature_database(
 
 /// Le moteur de détection : c'est ici qu'on déclare les stratégies actives (ADR-018).
 fn detection_engine(signatures: Box<dyn SignatureRepository>) -> Box<dyn DetectionStrategy> {
-    let strategies: Vec<Box<dyn DetectionStrategy>> =
-        vec![Box::new(SignatureStrategy::new(signatures))];
+    let strategies: Vec<Box<dyn DetectionStrategy>> = vec![
+        Box::new(SignatureStrategy::new(signatures)),
+        Box::new(
+            antivirus_detection::ExecutableHeuristicStrategy::with_default_rules(
+                antivirus_detection::ParserRegistry::standard(),
+            ),
+        ),
+    ];
     Box::new(DetectionEngine::new(strategies).expect("au moins une stratégie est déclarée"))
 }
 
