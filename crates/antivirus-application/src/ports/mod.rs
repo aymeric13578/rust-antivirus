@@ -12,7 +12,9 @@ mod secure_random;
 mod signature_repository;
 
 pub use content_verifier::{ContentVerifier, VerificationError, VerifiedSignature};
-pub use detection_strategy::{DetectionStrategy, DetectionSubject};
+pub use detection_strategy::{
+    DetectionAssessment, DetectionNote, DetectionStrategy, DetectionSubject,
+};
 pub use directory_walker::{DirectoryWalker, WalkItem};
 pub use event_publisher::EventPublisher;
 pub use executable_format_parser::{ExecutableFormatParser, ParseError};

@@ -1,5 +1,7 @@
 use antivirus_application::error::DetectionError;
-use antivirus_application::ports::{DetectionStrategy, DetectionSubject};
+use antivirus_application::ports::{
+    DetectionAssessment, DetectionNote, DetectionStrategy, DetectionSubject,
+};
 use antivirus_domain::detection::DetectionVerdict;
 
 use super::rules::{Finding, HeuristicRule, WritableExecutableSection};
@@ -42,31 +44,47 @@ impl DetectionStrategy for ExecutableHeuristicStrategy {
     }
 
     fn inspect(&self, subject: &DetectionSubject<'_>) -> Result<DetectionVerdict, DetectionError> {
+        Ok(self.assess(subject)?.verdict)
+    }
+
+    fn assess(
+        &self,
+        subject: &DetectionSubject<'_>,
+    ) -> Result<DetectionAssessment, DetectionError> {
+        let none = DetectionAssessment::new(DetectionVerdict::NotDetected);
         let Some(content) = subject.content else {
-            return Ok(DetectionVerdict::NotDetected);
+            return Ok(none);
         };
         let Some(parser) = self.registry.parser_for(subject.file_type) else {
-            return Ok(DetectionVerdict::NotDetected);
+            return Ok(none);
         };
-        // Un fichier malformé est attendu face à des fichiers hostiles : pas une panne.
-        let Ok(info) = parser.parse(content) else {
-            return Ok(DetectionVerdict::NotDetected);
+        // Un fichier malformé est attendu face à des fichiers hostiles : ce n'est pas une panne
+        // de la stratégie, ni une détection, mais on le signale (ADR-023).
+        let info = match parser.parse(content) {
+            Ok(info) => info,
+            Err(reason) => {
+                return Ok(DetectionAssessment {
+                    verdict: DetectionVerdict::NotDetected,
+                    notes: vec![DetectionNote::UnparseableExecutable(reason)],
+                });
+            }
         };
 
         let mut best: Option<Finding> = None;
         for rule in &self.rules {
-            if let Some(finding) = rule.evaluate(&info) {
-                if best.as_ref().is_none_or(|b| finding.score > b.score) {
-                    best = Some(finding);
-                }
+            if let Some(finding) = rule.evaluate(&info)
+                && best.as_ref().is_none_or(|b| finding.score > b.score)
+            {
+                best = Some(finding);
             }
         }
-        Ok(best.map_or(DetectionVerdict::NotDetected, |f| {
-            DetectionVerdict::Detected {
+        Ok(DetectionAssessment::new(best.map_or(
+            DetectionVerdict::NotDetected,
+            |f| DetectionVerdict::Detected {
                 threat_name: f.threat_name.to_string(),
                 score: f.score,
-            }
-        }))
+            },
+        )))
     }
 }
 
@@ -260,5 +278,54 @@ mod tests {
     fn a_strategy_without_rule_is_refused() {
         let (registry, _) = registry(Ok(info(false)));
         assert!(ExecutableHeuristicStrategy::new(registry, vec![]).is_err());
+    }
+
+    fn assess(
+        strategy: &ExecutableHeuristicStrategy,
+        file_type: FileType,
+        content: Option<&[u8]>,
+    ) -> DetectionAssessment {
+        let path = FilePath::new("/f").unwrap();
+        let digests = FileDigests::from_raw([0; 32], [0; 32]);
+        strategy
+            .assess(&DetectionSubject {
+                path: &path,
+                size: FileSize::new(1),
+                file_type,
+                digests: &digests,
+                content,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_malformed_executable_is_noted_but_never_detected() {
+        for error in [
+            ParseError::Truncated,
+            ParseError::Invalid("x"),
+            ParseError::TooLarge("x"),
+        ] {
+            let (registry, _) = registry(Err(error));
+            let strategy = ExecutableHeuristicStrategy::with_default_rules(registry);
+            let result = assess(&strategy, FileType::Elf, Some(b"x"));
+            assert_eq!(result.verdict, DetectionVerdict::NotDetected);
+            assert_eq!(
+                result.notes,
+                vec![DetectionNote::UnparseableExecutable(error)]
+            );
+        }
+    }
+
+    #[test]
+    fn no_note_without_content_without_parser_or_for_a_valid_file() {
+        let (registry, _) = registry(Ok(info(false)));
+        let strategy = ExecutableHeuristicStrategy::with_default_rules(registry);
+        assert!(assess(&strategy, FileType::Elf, None).notes.is_empty());
+        assert!(assess(&strategy, FileType::Pe, Some(b"x")).notes.is_empty());
+        assert!(
+            assess(&strategy, FileType::Elf, Some(b"x"))
+                .notes
+                .is_empty()
+        );
     }
 }

@@ -1,6 +1,7 @@
 use antivirus_domain::detection::DetectionVerdict;
 use antivirus_domain::file::{FileDigests, FilePath, FileSize, FileType};
 
+use super::ParseError;
 use crate::error::DetectionError;
 
 /// Ce qu'une stratégie de détection peut examiner (voir ADR-018).
@@ -14,6 +15,29 @@ pub struct DetectionSubject<'a> {
     pub content: Option<&'a [u8]>,
 }
 
+/// Information annexe produite pendant une analyse : ce n'est PAS une détection (ADR-023).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectionNote {
+    /// Le parseur du format a échoué : l'analyse structurelle n'a pas pu être faite.
+    UnparseableExecutable(ParseError),
+}
+
+/// Verdict d'une stratégie, accompagné des notes qu'elle a produites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectionAssessment {
+    pub verdict: DetectionVerdict,
+    pub notes: Vec<DetectionNote>,
+}
+
+impl DetectionAssessment {
+    pub fn new(verdict: DetectionVerdict) -> Self {
+        Self {
+            verdict,
+            notes: Vec::new(),
+        }
+    }
+}
+
 /// Port (Strategy) : une façon de détecter une menace (signatures, YARA, heuristiques…).
 ///
 /// - `Ok(Detected)`    : menace trouvée ;
@@ -22,9 +46,18 @@ pub struct DetectionSubject<'a> {
 pub trait DetectionStrategy: Send + Sync {
     fn name(&self) -> &'static str;
     fn inspect(&self, subject: &DetectionSubject<'_>) -> Result<DetectionVerdict, DetectionError>;
+
+    /// Verdict et notes. Par défaut : le verdict de `inspect`, sans note.
+    fn assess(
+        &self,
+        subject: &DetectionSubject<'_>,
+    ) -> Result<DetectionAssessment, DetectionError> {
+        Ok(DetectionAssessment::new(self.inspect(subject)?))
+    }
 }
 
 /// Permet de composer et de choisir les stratégies à l'exécution.
+/// `assess` DOIT être transmis, sinon les notes seraient perdues (ADR-023).
 impl DetectionStrategy for Box<dyn DetectionStrategy> {
     fn name(&self) -> &'static str {
         (**self).name()
@@ -32,5 +65,12 @@ impl DetectionStrategy for Box<dyn DetectionStrategy> {
 
     fn inspect(&self, subject: &DetectionSubject<'_>) -> Result<DetectionVerdict, DetectionError> {
         (**self).inspect(subject)
+    }
+
+    fn assess(
+        &self,
+        subject: &DetectionSubject<'_>,
+    ) -> Result<DetectionAssessment, DetectionError> {
+        (**self).assess(subject)
     }
 }

@@ -1,5 +1,5 @@
 use antivirus_application::error::DetectionError;
-use antivirus_application::ports::{DetectionStrategy, DetectionSubject};
+use antivirus_application::ports::{DetectionAssessment, DetectionStrategy, DetectionSubject};
 use antivirus_domain::detection::DetectionVerdict;
 
 const NAME: &str = "engine";
@@ -43,14 +43,26 @@ impl DetectionStrategy for DetectionEngine {
     }
 
     fn inspect(&self, subject: &DetectionSubject<'_>) -> Result<DetectionVerdict, DetectionError> {
+        Ok(self.assess(subject)?.verdict)
+    }
+
+    fn assess(
+        &self,
+        subject: &DetectionSubject<'_>,
+    ) -> Result<DetectionAssessment, DetectionError> {
         let mut best = DetectionVerdict::NotDetected;
+        let mut notes = Vec::new();
         for strategy in &self.strategies {
-            let verdict = strategy.inspect(subject)?;
-            if outranks(&verdict, &best) {
-                best = verdict;
+            let assessment = strategy.assess(subject)?;
+            notes.extend(assessment.notes);
+            if outranks(&assessment.verdict, &best) {
+                best = assessment.verdict;
             }
         }
-        Ok(best)
+        Ok(DetectionAssessment {
+            verdict: best,
+            notes,
+        })
     }
 }
 
@@ -210,5 +222,79 @@ mod tests {
         let inner = engine(vec![fixed(Err(failure()))]);
         let outer = engine(vec![Box::new(inner), fixed(Ok(detected("A", 20)))]);
         assert_eq!(inspect(&outer), Err(failure()));
+    }
+
+    use antivirus_application::ports::{DetectionNote, ParseError};
+
+    struct NoteStub(Option<ParseError>);
+
+    impl DetectionStrategy for NoteStub {
+        fn name(&self) -> &'static str {
+            "note"
+        }
+
+        fn inspect(&self, _s: &DetectionSubject<'_>) -> Result<DetectionVerdict, DetectionError> {
+            Ok(DetectionVerdict::NotDetected)
+        }
+
+        fn assess(&self, _s: &DetectionSubject<'_>) -> Result<DetectionAssessment, DetectionError> {
+            Ok(DetectionAssessment {
+                verdict: DetectionVerdict::NotDetected,
+                notes: self
+                    .0
+                    .map(DetectionNote::UnparseableExecutable)
+                    .into_iter()
+                    .collect(),
+            })
+        }
+    }
+
+    fn assess(e: &dyn DetectionStrategy) -> Result<DetectionAssessment, DetectionError> {
+        let path = FilePath::new("/f").unwrap();
+        let digests = FileDigests::from_raw([0; 32], [0; 32]);
+        e.assess(&DetectionSubject {
+            path: &path,
+            size: FileSize::new(1),
+            file_type: FileType::Unknown,
+            digests: &digests,
+            content: None,
+        })
+    }
+
+    #[test]
+    fn notes_from_every_strategy_are_collected_alongside_the_verdict() {
+        let e = engine(vec![
+            Box::new(NoteStub(Some(ParseError::Truncated))),
+            fixed(Ok(detected("A", 10))),
+            Box::new(NoteStub(Some(ParseError::Invalid("x")))),
+        ]);
+        let result = assess(&e).unwrap();
+        assert_eq!(result.verdict, detected("A", 10));
+        assert_eq!(
+            result.notes,
+            vec![
+                DetectionNote::UnparseableExecutable(ParseError::Truncated),
+                DetectionNote::UnparseableExecutable(ParseError::Invalid("x")),
+            ]
+        );
+    }
+
+    #[test]
+    fn notes_survive_nesting_through_boxed_strategies() {
+        let inner = engine(vec![Box::new(NoteStub(Some(ParseError::Truncated)))]);
+        let outer = engine(vec![
+            Box::new(inner),
+            fixed(Ok(DetectionVerdict::NotDetected)),
+        ]);
+        assert_eq!(
+            assess(&outer).unwrap().notes,
+            vec![DetectionNote::UnparseableExecutable(ParseError::Truncated)]
+        );
+    }
+
+    #[test]
+    fn a_strategy_without_notes_adds_none() {
+        let e = engine(vec![fixed(Ok(detected("A", 10))), Box::new(NoteStub(None))]);
+        assert!(assess(&e).unwrap().notes.is_empty());
     }
 }

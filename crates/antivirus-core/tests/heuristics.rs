@@ -77,3 +77,35 @@ fn a_writable_but_not_executable_section_is_not_detected() {
     let (_, verdict) = analyze(&elf64(3)); // WRITE | ALLOC
     assert_eq!(verdict, DetectionVerdict::NotDetected);
 }
+
+#[test]
+fn a_truncated_elf_is_reported_as_unreadable_not_as_a_detection() {
+    use antivirus_core::application::ports::ParseError;
+    use antivirus_core::application::use_cases::ContentAnalysis;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("broken.elf");
+    std::fs::write(&file, b"\x7fELF\x02\x01\x01\x00").unwrap();
+    let analysis = default_analyzer()
+        .execute(AnalyzeFileCommand { path: file })
+        .unwrap();
+    assert_eq!(analysis.file_type, FileType::Elf);
+    assert_eq!(analysis.verdict, DetectionVerdict::NotDetected);
+    assert_eq!(
+        analysis.content_analysis,
+        ContentAnalysis::Unparseable(ParseError::Truncated)
+    );
+}
+
+#[test]
+fn a_valid_elf_is_fully_analyzed() {
+    use antivirus_core::application::use_cases::ContentAnalysis;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ok.elf");
+    std::fs::write(&file, elf64(6)).unwrap();
+    let analysis = default_analyzer()
+        .execute(AnalyzeFileCommand { path: file })
+        .unwrap();
+    assert_eq!(analysis.content_analysis, ContentAnalysis::Performed);
+}

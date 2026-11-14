@@ -374,11 +374,17 @@ fn render_verdict(verdict: &DetectionVerdict) -> String {
 
 fn render(a: &FileAnalysis) -> String {
     let mut text = render_base(a);
-    if a.content_analysis == ContentAnalysis::SkippedTooLarge {
-        text.push_str(
+    match a.content_analysis {
+        ContentAnalysis::Performed => {}
+        ContentAnalysis::SkippedTooLarge => text.push_str(
             "\nAvertissement : analyse de contenu non effectuée (fichier trop gros) ; \
              seules les empreintes ont été examinées",
-        );
+        ),
+        ContentAnalysis::Unparseable(reason) => text.push_str(&format!(
+            "\nAvertissement : exécutable illisible ({reason}) ; l'analyse structurelle n'a pas \
+             pu être faite. Un fichier corrompu n'est pas une preuve de malveillance, mais cela \
+             ne garantit pas non plus qu'il soit sûr"
+        )),
     }
     text
 }
@@ -788,5 +794,20 @@ mod tests {
         };
         assert!(render(&skipped).contains("analyse de contenu non effectuée"));
         assert!(!render(&analysis(DetectionVerdict::NotDetected)).contains("Avertissement"));
+    }
+
+    #[test]
+    fn an_unreadable_executable_is_reported_without_being_called_suspect() {
+        let unreadable = FileAnalysis {
+            content_analysis: ContentAnalysis::Unparseable(
+                antivirus_core::application::ports::ParseError::Truncated,
+            ),
+            ..analysis(DetectionVerdict::NotDetected)
+        };
+        let text = render(&unreadable);
+        assert!(text.contains("exécutable illisible"));
+        assert!(text.contains("pas une preuve de malveillance"));
+        assert!(!text.contains("SUSPECT") && !text.contains("MENACE"));
+        assert_eq!(analyze_exit_status(&unreadable.verdict), 0);
     }
 }

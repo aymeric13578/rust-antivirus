@@ -5,6 +5,7 @@ use antivirus_domain::file::{FileDigests, FilePath, FileSize, FileType};
 
 use crate::commands::AnalyzeFileCommand;
 use crate::error::{AnalysisError, FileAccessError};
+use crate::ports::{DetectionNote, ParseError};
 use crate::ports::{
     DetectionStrategy, DetectionSubject, FileAnalyzer, FileContentReader, FileHasher,
     FileTypeDetector, HEADER_LEN,
@@ -19,6 +20,8 @@ pub enum ContentAnalysis {
     Performed,
     /// Fichier trop gros : seules les empreintes ont été examinées.
     SkippedTooLarge,
+    /// Le parseur du format a échoué ; ce n'est pas une détection (ADR-023).
+    Unparseable(ParseError),
 }
 
 /// Résultat de l'analyse d'un fichier.
@@ -121,13 +124,6 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrat
             });
         }
 
-        let content_analysis = if in_memory {
-            ContentAnalysis::Performed
-        } else {
-            tracing::info!(%path, "analyse de contenu non effectuée : fichier trop gros");
-            ContentAnalysis::SkippedTooLarge
-        };
-
         // Si une stratégie échoue, l'analyse échoue : jamais de « non détecté » par défaut.
         let subject = DetectionSubject {
             path: &path,
@@ -136,13 +132,31 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrat
             digests: &hashed.digests,
             content: in_memory.then_some(&prefix[..]),
         };
-        let verdict = self.detection.inspect(&subject)?;
+        let assessment = self.detection.assess(&subject)?;
+        let verdict = assessment.verdict;
         match &verdict {
             DetectionVerdict::Detected { threat_name, score } => {
                 tracing::warn!(%path, threat = %threat_name, score = score.value(), "menace détectée");
             }
             DetectionVerdict::NotDetected => tracing::debug!(%path, "aucune détection"),
         }
+
+        let unparseable = assessment
+            .notes
+            .iter()
+            .map(|note| match note {
+                DetectionNote::UnparseableExecutable(reason) => *reason,
+            })
+            .next();
+        let content_analysis = if !in_memory {
+            tracing::info!(%path, "analyse de contenu non effectuée : fichier trop gros");
+            ContentAnalysis::SkippedTooLarge
+        } else if let Some(reason) = unparseable {
+            tracing::info!(%path, %reason, "exécutable illisible");
+            ContentAnalysis::Unparseable(reason)
+        } else {
+            ContentAnalysis::Performed
+        };
 
         Ok(FileAnalysis {
             path,
@@ -592,5 +606,62 @@ mod tests {
         assert_eq!(result.content_analysis, ContentAnalysis::SkippedTooLarge);
         assert_eq!(*probe.seen.lock().unwrap(), vec![None]);
         assert_eq!(*hasher.seen.lock().unwrap(), data);
+    }
+
+    use crate::ports::DetectionAssessment;
+
+    /// Stratégie qui signale toujours un exécutable illisible.
+    struct NoteStrategy;
+
+    impl DetectionStrategy for NoteStrategy {
+        fn name(&self) -> &'static str {
+            "note"
+        }
+
+        fn inspect(
+            &self,
+            _subject: &DetectionSubject<'_>,
+        ) -> Result<DetectionVerdict, DetectionError> {
+            Ok(DetectionVerdict::NotDetected)
+        }
+
+        fn assess(
+            &self,
+            _subject: &DetectionSubject<'_>,
+        ) -> Result<DetectionAssessment, DetectionError> {
+            Ok(DetectionAssessment {
+                verdict: DetectionVerdict::NotDetected,
+                notes: vec![DetectionNote::UnparseableExecutable(ParseError::Truncated)],
+            })
+        }
+    }
+
+    fn note_case(
+        limit: u64,
+    ) -> AnalyzeFileUseCase<FakeReader, StubDetector, RecordingHasher, NoteStrategy> {
+        AnalyzeFileUseCase::new(
+            FakeReader::with("/f", Ok(vec![0; 101])),
+            StubDetector(FileType::Elf),
+            RecordingHasher::default(),
+            NoteStrategy,
+            FileSize::new(10_000),
+        )
+        .with_content_limit(FileSize::new(limit))
+    }
+
+    #[test]
+    fn an_unparseable_note_becomes_the_content_analysis_status_without_a_detection() {
+        let result = note_case(1000).execute(command("/f")).unwrap();
+        assert_eq!(
+            result.content_analysis,
+            ContentAnalysis::Unparseable(ParseError::Truncated)
+        );
+        assert_eq!(result.verdict, DetectionVerdict::NotDetected);
+    }
+
+    #[test]
+    fn skipped_too_large_takes_precedence_over_a_note() {
+        let result = note_case(100).execute(command("/f")).unwrap();
+        assert_eq!(result.content_analysis, ContentAnalysis::SkippedTooLarge);
     }
 }
