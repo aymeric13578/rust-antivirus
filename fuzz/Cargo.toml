@@ -1,0 +1,38 @@
+[package]
+name = "antivirus-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+antivirus-application = { path = "../crates/antivirus-application" }
+antivirus-detection = { path = "../crates/antivirus-detection" }
+antivirus-domain = { path = "../crates/antivirus-domain" }
+
+# Workspace propre : le fuzzer (nightly) ne touche pas au workspace principal (stable).
+[workspace]
+
+[[bin]]
+name = "elf_parser"
+path = "fuzz_targets/elf_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pe_parser"
+path = "fuzz_targets/pe_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "heuristics"
+path = "fuzz_targets/heuristics.rs"
+test = false
+doc = false
+bench = false
