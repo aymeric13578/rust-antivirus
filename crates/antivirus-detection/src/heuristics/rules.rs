@@ -11,6 +11,11 @@ pub struct Finding {
 /// Une règle heuristique : indépendante du format, elle ne lit qu'un `ExecutableInfo`.
 pub trait HeuristicRule: Send + Sync {
     fn evaluate(&self, info: &ExecutableInfo) -> Option<Finding>;
+
+    /// Version qui voit aussi le contenu complet du fichier. Par défaut : `evaluate`.
+    fn evaluate_with_content(&self, info: &ExecutableInfo, _content: &[u8]) -> Option<Finding> {
+        self.evaluate(info)
+    }
 }
 
 const WX_SCORE: ThreatScore = match ThreatScore::new(40) {

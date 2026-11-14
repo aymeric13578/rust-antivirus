@@ -4,6 +4,7 @@ use antivirus_application::ports::{
 };
 use antivirus_domain::detection::DetectionVerdict;
 
+use super::entropy::HighEntropyExecutableSection;
 use super::rules::{Finding, HeuristicRule, WritableExecutableSection};
 use crate::executable_formats::ParserRegistry;
 
@@ -33,7 +34,10 @@ impl ExecutableHeuristicStrategy {
     pub fn with_default_rules(registry: ParserRegistry) -> Self {
         Self {
             registry,
-            rules: vec![Box::new(WritableExecutableSection)],
+            rules: vec![
+                Box::new(WritableExecutableSection),
+                Box::new(HighEntropyExecutableSection::new()),
+            ],
         }
     }
 }
@@ -72,7 +76,7 @@ impl DetectionStrategy for ExecutableHeuristicStrategy {
 
         let mut best: Option<Finding> = None;
         for rule in &self.rules {
-            if let Some(finding) = rule.evaluate(&info)
+            if let Some(finding) = rule.evaluate_with_content(&info, content)
                 && best.as_ref().is_none_or(|b| finding.score > b.score)
             {
                 best = Some(finding);

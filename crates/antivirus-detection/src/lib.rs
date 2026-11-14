@@ -8,7 +8,8 @@ mod signature_strategy;
 pub use engine::DetectionEngine;
 pub use executable_formats::{ElfParser, MachOParser, ParserRegistry, PeParser};
 pub use heuristics::{
-    ExecutableHeuristicStrategy, Finding, HeuristicRule, WritableExecutableSection,
+    ExecutableHeuristicStrategy, Finding, HeuristicRule, HighEntropyExecutableSection,
+    WritableExecutableSection, shannon_entropy,
 };
 pub use magic_bytes::MagicBytesDetector;
 pub use signature_strategy::SignatureStrategy;

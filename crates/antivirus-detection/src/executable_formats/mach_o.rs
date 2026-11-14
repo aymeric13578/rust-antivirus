@@ -73,6 +73,10 @@ fn parse_fat(content: &[u8], is_64: bool) -> Result<ExecutableInfo, ParseError> 
             ParseError::NotThisFormat => ParseError::Invalid("tranche qui n'est pas un Mach-O"),
             other => other,
         })?;
+        // Les offsets d'une tranche sont relatifs à la tranche : on les rend relatifs au fichier.
+        for section in &mut info.sections {
+            section.offset = section.offset.saturating_add(offset);
+        }
         sections.append(&mut info.sections);
         if first.is_none() {
             first = Some(info);
@@ -793,5 +797,33 @@ mod tests {
                 let _ = MachOParser.parse(&data[..end]);
             }
         }
+    }
+
+    #[test]
+    fn section_offsets_of_a_universal_binary_are_relative_to_the_whole_file() {
+        for (is_64, slice_at) in [(false, 28u64), (true, 40u64)] {
+            let slice = build(
+                true,
+                false,
+                X86_64,
+                None,
+                &[("__TEXT", 5, vec![("__text", 0, 0x100, 0x20)])],
+            );
+            let info = MachOParser.parse(&fat(is_64, &[(X86_64, slice)])).unwrap();
+            assert_eq!(
+                info.sections[0].offset,
+                slice_at + 0x100,
+                "fat 64 bits : {is_64}"
+            );
+        }
+        // Une tranche seule garde ses offsets.
+        let thin = build(
+            true,
+            false,
+            X86_64,
+            None,
+            &[("__TEXT", 5, vec![("__text", 0, 0x100, 0x20)])],
+        );
+        assert_eq!(MachOParser.parse(&thin).unwrap().sections[0].offset, 0x100);
     }
 }
