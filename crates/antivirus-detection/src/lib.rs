@@ -6,7 +6,7 @@ mod magic_bytes;
 mod signature_strategy;
 
 pub use engine::DetectionEngine;
-pub use executable_formats::{ElfParser, ParserRegistry};
+pub use executable_formats::{ElfParser, ParserRegistry, PeParser};
 pub use heuristics::{
     ExecutableHeuristicStrategy, Finding, HeuristicRule, WritableExecutableSection,
 };
