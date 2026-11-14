@@ -1,11 +1,12 @@
 use antivirus_application::ports::FileTypeDetector;
 use antivirus_domain::file::FileType;
 
+use crate::executable_formats::MAX_FAT_ARCHES;
+
 /// Détecteur de format par « magic bytes ».
 ///
-/// Limite connue : tout fichier commençant par `MZ` est classé `Pe`,
-/// y compris un ancien exécutable DOS. Une vérification de l'en-tête PE
-/// complet viendra avec l'analyse des formats exécutables.
+/// Limite connue : tout fichier commençant par `MZ` est classé `Pe`, y compris un ancien
+/// exécutable DOS ; c'est `PeParser` qui vérifie la vraie structure.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MagicBytesDetector;
 
@@ -17,8 +18,20 @@ const MACHO: [&[u8]; 4] = [
     &[0xCE, 0xFA, 0xED, 0xFE], // 32 bits, little-endian
     &[0xCF, 0xFA, 0xED, 0xFE], // 64 bits, little-endian
 ];
+const FAT: [&[u8]; 2] = [&[0xCA, 0xFE, 0xBA, 0xBE], &[0xCA, 0xFE, 0xBA, 0xBF]];
 const ZIP: [&[u8]; 2] = [b"PK\x03\x04", b"PK\x05\x06"]; // normal, archive vide
 const SCRIPT: &[u8] = b"#!";
+
+/// CAFEBABE est aussi la signature d'une classe Java. Un binaire universel Mach-O annonce ensuite
+/// un petit nombre d'architectures ; une classe Java a une version >= 45 à cet emplacement.
+fn is_universal_mach_o(header: &[u8]) -> bool {
+    FAT.iter().any(|m| header.starts_with(m))
+        && header
+            .get(4..8)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_be_bytes)
+            .is_some_and(|count| (1..=MAX_FAT_ARCHES).contains(&count))
+}
 
 impl FileTypeDetector for MagicBytesDetector {
     fn detect(&self, header: &[u8]) -> FileType {
@@ -26,7 +39,7 @@ impl FileTypeDetector for MagicBytesDetector {
             FileType::Elf
         } else if header.starts_with(PE) {
             FileType::Pe
-        } else if MACHO.iter().any(|m| header.starts_with(m)) {
+        } else if MACHO.iter().any(|m| header.starts_with(m)) || is_universal_mach_o(header) {
             FileType::MachO
         } else if ZIP.iter().any(|m| header.starts_with(m)) {
             FileType::Zip
@@ -88,7 +101,36 @@ mod tests {
     }
 
     #[test]
-    fn java_class_signature_is_ambiguous_so_unknown() {
+    fn cafebabe_without_a_count_is_still_unknown() {
         assert_eq!(detect(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0]), FileType::Unknown);
+    }
+
+    #[test]
+    fn a_universal_binary_is_detected_by_its_architecture_count() {
+        assert_eq!(
+            detect(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2]),
+            FileType::MachO
+        );
+        assert_eq!(
+            detect(&[0xCA, 0xFE, 0xBA, 0xBF, 0, 0, 0, 1]),
+            FileType::MachO
+        );
+    }
+
+    #[test]
+    fn the_architecture_count_bounds_are_exact() {
+        let with_count = |n: u8| detect(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, n]);
+        assert_eq!(with_count(0), FileType::Unknown);
+        assert_eq!(with_count(MAX_FAT_ARCHES as u8), FileType::MachO);
+        assert_eq!(with_count(MAX_FAT_ARCHES as u8 + 1), FileType::Unknown);
+    }
+
+    #[test]
+    fn a_java_class_is_not_mistaken_for_a_universal_binary() {
+        // minor 0, major 52 (Java 8)
+        assert_eq!(
+            detect(&[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52]),
+            FileType::Unknown
+        );
     }
 }

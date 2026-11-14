@@ -36,3 +36,10 @@ path = "fuzz_targets/heuristics.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mach_o_parser"
+path = "fuzz_targets/mach_o_parser.rs"
+test = false
+doc = false
+bench = false

@@ -3,6 +3,7 @@ use antivirus_application::ports::ExecutableFormatParser;
 use antivirus_domain::file::FileType;
 
 use super::elf::ElfParser;
+use super::mach_o::MachOParser;
 use super::pe::PeParser;
 
 /// Choisit le parseur d'après le format (Factory, voir ADR-021).
@@ -24,10 +25,14 @@ impl ParserRegistry {
         Ok(Self { parsers })
     }
 
-    /// Les parseurs disponibles aujourd'hui : ELF et PE. Mach-O s'ajoutera ici.
+    /// Les parseurs disponibles aujourd'hui : ELF, PE et Mach-O.
     pub fn standard() -> Self {
         Self {
-            parsers: vec![Box::new(ElfParser), Box::new(PeParser)],
+            parsers: vec![
+                Box::new(ElfParser),
+                Box::new(PeParser),
+                Box::new(MachOParser),
+            ],
         }
     }
 
@@ -92,10 +97,12 @@ mod tests {
     }
 
     #[test]
-    fn the_standard_registry_knows_elf_and_pe_but_not_mach_o_yet() {
+    fn the_standard_registry_knows_the_three_executable_formats_only() {
         let registry = ParserRegistry::standard();
-        assert!(registry.parser_for(FileType::Elf).is_some());
-        assert!(registry.parser_for(FileType::Pe).is_some());
-        assert!(registry.parser_for(FileType::MachO).is_none());
+        for format in [FileType::Elf, FileType::Pe, FileType::MachO] {
+            assert!(registry.parser_for(format).is_some(), "{}", format.name());
+        }
+        assert!(registry.parser_for(FileType::Zip).is_none());
+        assert!(registry.parser_for(FileType::Script).is_none());
     }
 }

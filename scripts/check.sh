@@ -39,7 +39,7 @@ elif ! cargo fuzz --help >/dev/null 2>&1 || ! rustup toolchain list | grep -q ni
 else
   (
     cd fuzz
-    for t in elf_parser pe_parser heuristics; do
+    for t in elf_parser pe_parser mach_o_parser heuristics; do
       mkdir -p "corpus/$t"
       cargo +nightly fuzz run "$t" "corpus/$t" "seeds/$t" -- \
         -max_total_time="$FUZZ_SECONDS" -max_len=65536 >/dev/null 2>&1 || {
