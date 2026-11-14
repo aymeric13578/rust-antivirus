@@ -5,6 +5,7 @@ use antivirus_domain::scanning::{CompletedScan, Scan, ScanEvent};
 use crate::commands::{AnalyzeFileCommand, ScanDirectoryCommand};
 use crate::error::ScanError;
 use crate::ports::{DirectoryWalker, EventPublisher, FileAnalyzer, WalkItem};
+use crate::use_cases::ContentAnalysis;
 
 /// Nombre maximal d'échecs détaillés dans le rapport (le compteur reste exact).
 pub const MAX_REPORTED_FAILURES: usize = 100;
@@ -15,11 +16,40 @@ pub struct FileFailure {
     pub reason: String,
 }
 
+/// Fichiers analysés mais pas examinés en profondeur (voir ADR-024).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanCoverage {
+    /// Contenu non examiné : fichier trop gros, seules les empreintes ont été vérifiées.
+    pub content_skipped: u64,
+    /// Exécutable dont la structure n'a pas pu être lue.
+    pub unparseable: u64,
+}
+
+impl ScanCoverage {
+    fn record(&mut self, content_analysis: ContentAnalysis) {
+        match content_analysis {
+            ContentAnalysis::Performed => {}
+            ContentAnalysis::SkippedTooLarge => {
+                self.content_skipped = self.content_skipped.saturating_add(1);
+            }
+            ContentAnalysis::Unparseable(_) => {
+                self.unparseable = self.unparseable.saturating_add(1);
+            }
+        }
+    }
+
+    /// Vrai si tous les fichiers analysés l'ont été en profondeur.
+    pub const fn is_complete(&self) -> bool {
+        self.content_skipped == 0 && self.unparseable == 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanReport {
     pub scan: CompletedScan,
     /// Au plus `MAX_REPORTED_FAILURES` entrées ; voir `scan.counters().failed` pour le total.
     pub failures: Vec<FileFailure>,
+    pub coverage: ScanCoverage,
 }
 
 pub struct ScanDirectoryUseCase<W: DirectoryWalker, A: FileAnalyzer, P: EventPublisher> {
@@ -42,6 +72,7 @@ impl<W: DirectoryWalker, A: FileAnalyzer, P: EventPublisher> ScanDirectoryUseCas
         let id = command.scan_id;
         let mut scan = Scan::start(id, root.clone());
         let mut failures = Vec::new();
+        let mut coverage = ScanCoverage::default();
 
         self.publisher.publish(ScanEvent::ScanStarted {
             scan_id: id,
@@ -49,7 +80,9 @@ impl<W: DirectoryWalker, A: FileAnalyzer, P: EventPublisher> ScanDirectoryUseCas
         });
 
         let walked = self.walker.walk(&root, &mut |item| match item {
-            WalkItem::File(path) => self.analyze_one(&mut scan, &mut failures, path),
+            WalkItem::File(path) => {
+                self.analyze_one(&mut scan, &mut failures, &mut coverage, path);
+            }
             WalkItem::Unreadable { path, error } => {
                 self.fail(&mut scan, &mut failures, path, error.to_string());
             }
@@ -70,10 +103,17 @@ impl<W: DirectoryWalker, A: FileAnalyzer, P: EventPublisher> ScanDirectoryUseCas
         Ok(ScanReport {
             scan: completed,
             failures,
+            coverage,
         })
     }
 
-    fn analyze_one(&self, scan: &mut Scan, failures: &mut Vec<FileFailure>, path: FilePath) {
+    fn analyze_one(
+        &self,
+        scan: &mut Scan,
+        failures: &mut Vec<FileFailure>,
+        coverage: &mut ScanCoverage,
+        path: FilePath,
+    ) {
         let id = scan.id();
         let command = AnalyzeFileCommand {
             path: path.as_path().to_path_buf(),
@@ -81,6 +121,7 @@ impl<W: DirectoryWalker, A: FileAnalyzer, P: EventPublisher> ScanDirectoryUseCas
         match self.analyzer.analyze(command) {
             Ok(analysis) => {
                 scan.record_analysis(&analysis.verdict);
+                coverage.record(analysis.content_analysis);
                 self.publisher.publish(ScanEvent::FileAnalyzed {
                     scan_id: id,
                     path: path.clone(),
@@ -130,6 +171,7 @@ mod tests {
 
     use super::*;
     use crate::error::{AnalysisError, FileAccessError};
+    use crate::ports::ParseError;
     use crate::use_cases::FileAnalysis;
 
     fn fp(p: &str) -> FilePath {
@@ -143,15 +185,23 @@ mod tests {
         }
     }
 
-    fn analysis(path: &str, verdict: DetectionVerdict) -> FileAnalysis {
+    fn analysis_with(
+        path: &str,
+        verdict: DetectionVerdict,
+        content_analysis: ContentAnalysis,
+    ) -> FileAnalysis {
         FileAnalysis {
             path: fp(path),
             size: FileSize::new(1),
             file_type: FileType::Unknown,
             digests: FileDigests::from_raw([0; 32], [0; 32]),
             verdict,
-            content_analysis: crate::use_cases::ContentAnalysis::Performed,
+            content_analysis,
         }
+    }
+
+    fn analysis(path: &str, verdict: DetectionVerdict) -> FileAnalysis {
+        analysis_with(path, verdict, ContentAnalysis::Performed)
     }
 
     struct FakeWalker {
@@ -412,5 +462,85 @@ mod tests {
         let report = uc.execute(command()).unwrap();
         assert_eq!(report.scan.counters().failed, 150);
         assert_eq!(report.failures.len(), MAX_REPORTED_FAILURES);
+    }
+
+    #[test]
+    fn coverage_counts_skipped_and_unparseable_files() {
+        let clean = DetectionVerdict::NotDetected;
+        let (uc, _) = build(
+            vec![
+                WalkItem::File(fp("/ok")),
+                WalkItem::File(fp("/big1")),
+                WalkItem::File(fp("/big2")),
+                WalkItem::File(fp("/broken")),
+            ],
+            vec![
+                ("/ok", Ok(analysis("/ok", clean.clone()))),
+                (
+                    "/big1",
+                    Ok(analysis_with(
+                        "/big1",
+                        clean.clone(),
+                        ContentAnalysis::SkippedTooLarge,
+                    )),
+                ),
+                (
+                    "/big2",
+                    Ok(analysis_with(
+                        "/big2",
+                        clean.clone(),
+                        ContentAnalysis::SkippedTooLarge,
+                    )),
+                ),
+                (
+                    "/broken",
+                    Ok(analysis_with(
+                        "/broken",
+                        clean,
+                        ContentAnalysis::Unparseable(ParseError::Truncated),
+                    )),
+                ),
+            ],
+        );
+        let report = uc.execute(command()).unwrap();
+        assert_eq!(
+            report.coverage,
+            ScanCoverage {
+                content_skipped: 2,
+                unparseable: 1
+            }
+        );
+        assert!(!report.coverage.is_complete());
+        assert_eq!(report.scan.counters().analyzed, 4);
+    }
+
+    #[test]
+    fn failures_are_not_counted_in_the_coverage() {
+        let (uc, _) = build(
+            vec![
+                WalkItem::File(fp("/denied")),
+                WalkItem::Unreadable {
+                    path: fp("/locked"),
+                    error: FileAccessError::PermissionDenied,
+                },
+            ],
+            vec![(
+                "/denied",
+                Err(AnalysisError::Access(FileAccessError::PermissionDenied)),
+            )],
+        );
+        let report = uc.execute(command()).unwrap();
+        assert_eq!(report.scan.counters().failed, 2);
+        assert_eq!(report.coverage, ScanCoverage::default());
+        assert!(report.coverage.is_complete());
+    }
+
+    #[test]
+    fn fully_analyzed_files_leave_the_coverage_complete() {
+        let (uc, _) = build(
+            vec![WalkItem::File(fp("/a"))],
+            vec![("/a", Ok(analysis("/a", DetectionVerdict::NotDetected)))],
+        );
+        assert!(uc.execute(command()).unwrap().coverage.is_complete());
     }
 }

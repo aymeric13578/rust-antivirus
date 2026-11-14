@@ -455,6 +455,18 @@ fn render_scan(report: &ScanReport, threats: &[Threat]) -> String {
         ));
     }
     lines.push(bilan);
+    if !report.coverage.is_complete() {
+        let (skipped, unreadable) = (report.coverage.content_skipped, report.coverage.unparseable);
+        let deep = c
+            .analyzed
+            .saturating_sub(skipped)
+            .saturating_sub(unreadable);
+        lines.push(format!(
+            "Couverture : {deep} fichier(s) examiné(s) en profondeur sur {} analysé(s) ; \
+             {skipped} trop gros (empreintes seules), {unreadable} exécutable(s) illisible(s)",
+            c.analyzed
+        ));
+    }
     lines.join("\n")
 }
 
@@ -540,6 +552,7 @@ mod tests {
         ScanReport {
             scan: scan.complete(),
             failures,
+            coverage: antivirus_core::application::use_cases::ScanCoverage::default(),
         }
     }
 
@@ -809,5 +822,36 @@ mod tests {
         assert!(text.contains("pas une preuve de malveillance"));
         assert!(!text.contains("SUSPECT") && !text.contains("MENACE"));
         assert_eq!(analyze_exit_status(&unreadable.verdict), 0);
+    }
+
+    fn with_coverage(skipped: u64, unparseable: u64) -> ScanReport {
+        ScanReport {
+            coverage: antivirus_core::application::use_cases::ScanCoverage {
+                content_skipped: skipped,
+                unparseable,
+            },
+            ..report(10, 0, 0)
+        }
+    }
+
+    #[test]
+    fn an_incomplete_coverage_is_stated_with_the_numbers() {
+        let text = render_scan(&with_coverage(1, 2), &[]);
+        assert!(text.contains("Couverture : 7 fichier(s) examiné(s) en profondeur sur 10"));
+        assert!(text.contains("1 trop gros"));
+        assert!(text.contains("2 exécutable(s) illisible(s)"));
+    }
+
+    #[test]
+    fn a_complete_coverage_adds_no_line() {
+        assert!(!render_scan(&report(10, 0, 0), &[]).contains("Couverture"));
+    }
+
+    #[test]
+    fn the_coverage_line_does_not_hide_a_detection_nor_claim_safety() {
+        let text = render_scan(&with_coverage(1, 0), &[threat(100)]);
+        assert!(text.contains("MENACE : /a"));
+        assert!(text.contains("Couverture"));
+        assert!(!text.to_lowercase().contains("sain"));
     }
 }

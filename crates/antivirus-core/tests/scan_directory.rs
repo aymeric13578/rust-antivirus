@@ -110,3 +110,25 @@ fn missing_root_is_an_error() {
         Some(ScanError::Walk(FileAccessError::NotFound))
     );
 }
+
+#[test]
+fn a_truncated_elf_is_counted_in_the_coverage_of_a_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("ok.txt"), b"hello");
+    write(&dir.path().join("broken.elf"), b"\x7fELF\x02\x01\x01\x00");
+
+    let report = default_scanner(Recorder::default())
+        .execute(command(dir.path().to_path_buf()))
+        .unwrap();
+    assert_eq!(
+        report.scan.counters(),
+        ScanCounters {
+            analyzed: 2,
+            detected: 0,
+            failed: 0
+        }
+    );
+    assert_eq!(report.coverage.unparseable, 1);
+    assert_eq!(report.coverage.content_skipped, 0);
+    assert!(!report.coverage.is_complete());
+}
