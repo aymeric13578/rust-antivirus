@@ -33,7 +33,7 @@ fn fail(msg: impl fmt::Display) -> KeyToolError {
     KeyToolError(msg.to_string())
 }
 
-fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, KeyToolError> {
+pub(crate) fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, KeyToolError> {
     let io = |e: std::io::Error| fail(format!("{} : {e}", path.display()));
     let mut bytes = Vec::new();
     File::open(path)

@@ -43,3 +43,10 @@ path = "fuzz_targets/mach_o_parser.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rule_parser"
+path = "fuzz_targets/rule_parser.rs"
+test = false
+doc = false
+bench = false

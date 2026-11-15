@@ -22,6 +22,8 @@ pub enum ContentAnalysis {
     SkippedTooLarge,
     /// Le parseur du format a échoué ; ce n'est pas une détection (ADR-023).
     Unparseable(ParseError),
+    /// Le budget de recherche des règles est épuisé ; ce n'est pas une détection (ADR-031).
+    RulesIncomplete,
 }
 
 /// Résultat de l'analyse d'un fichier.
@@ -141,19 +143,23 @@ impl<R: FileContentReader, D: FileTypeDetector, H: FileHasher, S: DetectionStrat
             DetectionVerdict::NotDetected => tracing::debug!(%path, "aucune détection"),
         }
 
-        let unparseable = assessment
+        let unparseable = assessment.notes.iter().find_map(|note| match note {
+            DetectionNote::UnparseableExecutable(reason) => Some(*reason),
+            DetectionNote::RulesIncomplete => None,
+        });
+        let rules_incomplete = assessment
             .notes
             .iter()
-            .map(|note| match note {
-                DetectionNote::UnparseableExecutable(reason) => *reason,
-            })
-            .next();
+            .any(|note| matches!(note, DetectionNote::RulesIncomplete));
         let content_analysis = if !in_memory {
             tracing::info!(%path, "analyse de contenu non effectuée : fichier trop gros");
             ContentAnalysis::SkippedTooLarge
         } else if let Some(reason) = unparseable {
             tracing::info!(%path, %reason, "exécutable illisible");
             ContentAnalysis::Unparseable(reason)
+        } else if rules_incomplete {
+            tracing::info!(%path, "règles : budget de recherche épuisé");
+            ContentAnalysis::RulesIncomplete
         } else {
             ContentAnalysis::Performed
         };
@@ -663,5 +669,73 @@ mod tests {
     fn skipped_too_large_takes_precedence_over_a_note() {
         let result = note_case(100).execute(command("/f")).unwrap();
         assert_eq!(result.content_analysis, ContentAnalysis::SkippedTooLarge);
+    }
+
+    /// Stratégie qui produit des notes fixes.
+    struct ManyNotes(Vec<DetectionNote>);
+
+    impl DetectionStrategy for ManyNotes {
+        fn name(&self) -> &'static str {
+            "notes"
+        }
+
+        fn inspect(
+            &self,
+            _subject: &DetectionSubject<'_>,
+        ) -> Result<DetectionVerdict, DetectionError> {
+            Ok(DetectionVerdict::NotDetected)
+        }
+
+        fn assess(
+            &self,
+            _subject: &DetectionSubject<'_>,
+        ) -> Result<DetectionAssessment, DetectionError> {
+            Ok(DetectionAssessment {
+                verdict: DetectionVerdict::NotDetected,
+                notes: self.0.clone(),
+            })
+        }
+    }
+
+    fn status_with(notes: Vec<DetectionNote>, content_limit: u64) -> ContentAnalysis {
+        AnalyzeFileUseCase::new(
+            FakeReader::with("/f", Ok(vec![0; 101])),
+            StubDetector(FileType::Elf),
+            RecordingHasher::default(),
+            ManyNotes(notes),
+            FileSize::new(10_000),
+        )
+        .with_content_limit(FileSize::new(content_limit))
+        .execute(command("/f"))
+        .unwrap()
+        .content_analysis
+    }
+
+    #[test]
+    fn a_rules_incomplete_note_becomes_the_content_analysis_status() {
+        assert_eq!(
+            status_with(vec![DetectionNote::RulesIncomplete], 1000),
+            ContentAnalysis::RulesIncomplete
+        );
+    }
+
+    #[test]
+    fn unparseable_takes_precedence_over_incomplete_rules() {
+        let notes = vec![
+            DetectionNote::RulesIncomplete,
+            DetectionNote::UnparseableExecutable(ParseError::Truncated),
+        ];
+        assert_eq!(
+            status_with(notes, 1000),
+            ContentAnalysis::Unparseable(ParseError::Truncated)
+        );
+    }
+
+    #[test]
+    fn skipped_too_large_takes_precedence_over_incomplete_rules() {
+        assert_eq!(
+            status_with(vec![DetectionNote::RulesIncomplete], 100),
+            ContentAnalysis::SkippedTooLarge
+        );
     }
 }

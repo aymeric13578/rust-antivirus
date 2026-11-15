@@ -20,6 +20,8 @@ pub struct DetectionSubject<'a> {
 pub enum DetectionNote {
     /// Le parseur du format a échoué : l'analyse structurelle n'a pas pu être faite.
     UnparseableExecutable(ParseError),
+    /// Le budget de recherche des règles est épuisé : certaines règles n'ont pas été évaluées (ADR-031).
+    RulesIncomplete,
 }
 
 /// Verdict d'une stratégie, accompagné des notes qu'elle a produites.

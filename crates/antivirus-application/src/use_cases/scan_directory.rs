@@ -23,6 +23,8 @@ pub struct ScanCoverage {
     pub content_skipped: u64,
     /// Exécutable dont la structure n'a pas pu être lue.
     pub unparseable: u64,
+    /// Recherche par règles interrompue (budget épuisé) : certaines règles n'ont pas été évaluées.
+    pub rules_incomplete: u64,
 }
 
 impl ScanCoverage {
@@ -32,6 +34,9 @@ impl ScanCoverage {
             ContentAnalysis::SkippedTooLarge => {
                 self.content_skipped = self.content_skipped.saturating_add(1);
             }
+            ContentAnalysis::RulesIncomplete => {
+                self.rules_incomplete = self.rules_incomplete.saturating_add(1);
+            }
             ContentAnalysis::Unparseable(_) => {
                 self.unparseable = self.unparseable.saturating_add(1);
             }
@@ -40,7 +45,7 @@ impl ScanCoverage {
 
     /// Vrai si tous les fichiers analysés l'ont été en profondeur.
     pub const fn is_complete(&self) -> bool {
-        self.content_skipped == 0 && self.unparseable == 0
+        self.content_skipped == 0 && self.unparseable == 0 && self.rules_incomplete == 0
     }
 }
 
@@ -507,7 +512,8 @@ mod tests {
             report.coverage,
             ScanCoverage {
                 content_skipped: 2,
-                unparseable: 1
+                unparseable: 1,
+                rules_incomplete: 0
             }
         );
         assert!(!report.coverage.is_complete());
@@ -542,5 +548,26 @@ mod tests {
             vec![("/a", Ok(analysis("/a", DetectionVerdict::NotDetected)))],
         );
         assert!(uc.execute(command()).unwrap().coverage.is_complete());
+    }
+
+    #[test]
+    fn coverage_counts_files_with_incomplete_rules() {
+        let (uc, _) = build(
+            vec![WalkItem::File(fp("/a")), WalkItem::File(fp("/b"))],
+            vec![
+                (
+                    "/a",
+                    Ok(analysis_with(
+                        "/a",
+                        DetectionVerdict::NotDetected,
+                        ContentAnalysis::RulesIncomplete,
+                    )),
+                ),
+                ("/b", Ok(analysis("/b", DetectionVerdict::NotDetected))),
+            ],
+        );
+        let report = uc.execute(command()).unwrap();
+        assert_eq!(report.coverage.rules_incomplete, 1);
+        assert!(!report.coverage.is_complete());
     }
 }

@@ -3,6 +3,7 @@ mod engine;
 mod executable_formats;
 mod heuristics;
 mod magic_bytes;
+mod rules;
 mod signature_strategy;
 
 pub use engine::DetectionEngine;
@@ -12,4 +13,5 @@ pub use heuristics::{
     WritableExecutableSection, shannon_entropy,
 };
 pub use magic_bytes::MagicBytesDetector;
+pub use rules::{RuleMatch, RuleParseError, RuleScanError, RuleScanReport, RuleSet, RuleStrategy};
 pub use signature_strategy::SignatureStrategy;

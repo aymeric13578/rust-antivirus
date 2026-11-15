@@ -1,11 +1,14 @@
 //! Composition root : assemble les implémentations concrètes (voir ADR-008).
 //! Les applications (cli, desktop) ne dépendent que de cette crate.
 pub use antivirus_application as application;
+pub use antivirus_detection::RuleSet;
 pub use antivirus_infrastructure::{
     ImportError, ImportReport, RejectedLine, import_signature_file, write_exposure,
 };
 
+mod rules;
 mod signing;
+pub use rules::{RulesError, load_signed_rules};
 pub use signing::{KeyToolError, build_verifier, generate_key_pair, sign_list_file};
 
 use std::path::Path;
@@ -73,8 +76,11 @@ pub fn open_signature_database(
 }
 
 /// Le moteur de détection : c'est ici qu'on déclare les stratégies actives (ADR-018).
-fn detection_engine(signatures: Box<dyn SignatureRepository>) -> Box<dyn DetectionStrategy> {
-    let strategies: Vec<Box<dyn DetectionStrategy>> = vec![
+fn detection_engine(
+    signatures: Box<dyn SignatureRepository>,
+    rules: Option<RuleSet>,
+) -> Box<dyn DetectionStrategy> {
+    let mut strategies: Vec<Box<dyn DetectionStrategy>> = vec![
         Box::new(SignatureStrategy::new(signatures)),
         Box::new(
             antivirus_detection::ExecutableHeuristicStrategy::with_default_rules(
@@ -82,15 +88,26 @@ fn detection_engine(signatures: Box<dyn SignatureRepository>) -> Box<dyn Detecti
             ),
         ),
     ];
+    if let Some(rules) = rules {
+        strategies.push(Box::new(antivirus_detection::RuleStrategy::new(rules)));
+    }
     Box::new(DetectionEngine::new(strategies).expect("au moins une stratégie est déclarée"))
 }
 
 pub fn analyzer_with(signatures: Box<dyn SignatureRepository>) -> DefaultAnalyzer {
+    analyzer_with_rules(signatures, None)
+}
+
+/// Analyseur avec, en plus, des règles déjà authentifiées (voir `load_signed_rules`).
+pub fn analyzer_with_rules(
+    signatures: Box<dyn SignatureRepository>,
+    rules: Option<RuleSet>,
+) -> DefaultAnalyzer {
     AnalyzeFileUseCase::new(
         current_platform().file_reader(),
         MagicBytesDetector,
         StreamingHasher,
-        detection_engine(signatures),
+        detection_engine(signatures, rules),
         FileSize::new(DEFAULT_MAX_FILE_SIZE),
     )
 }
@@ -103,9 +120,17 @@ pub fn scanner_with<P: EventPublisher>(
     signatures: Box<dyn SignatureRepository>,
     publisher: P,
 ) -> ScanDirectoryUseCase<Box<dyn DirectoryWalker>, DefaultAnalyzer, P> {
+    scanner_with_rules(signatures, None, publisher)
+}
+
+pub fn scanner_with_rules<P: EventPublisher>(
+    signatures: Box<dyn SignatureRepository>,
+    rules: Option<RuleSet>,
+    publisher: P,
+) -> ScanDirectoryUseCase<Box<dyn DirectoryWalker>, DefaultAnalyzer, P> {
     ScanDirectoryUseCase::new(
         current_platform().directory_walker(),
-        analyzer_with(signatures),
+        analyzer_with_rules(signatures, rules),
         publisher,
     )
 }

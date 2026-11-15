@@ -11,9 +11,9 @@ use antivirus_core::application::domain::scanning::{ScanCounters, ScanEvent};
 use antivirus_core::application::ports::{EventPublisher, SignatureRepository};
 use antivirus_core::application::use_cases::{ContentAnalysis, FileAnalysis, ScanReport};
 use antivirus_core::{
-    ImportReport, analyzer_with, build_verifier, builtin_repository, generate_key_pair,
-    import_signature_file, new_scan_id, open_signature_database, scanner_with, sign_list_file,
-    write_exposure,
+    ImportReport, RuleSet, analyzer_with_rules, build_verifier, builtin_repository,
+    generate_key_pair, import_signature_file, load_signed_rules, new_scan_id,
+    open_signature_database, scanner_with_rules, sign_list_file, write_exposure,
 };
 
 const USAGE: &str = "usage : antivirus-cli analyze [--db <base>] [--trust <confiance>] <fichier>\n\
@@ -21,6 +21,7 @@ const USAGE: &str = "usage : antivirus-cli analyze [--db <base>] [--trust <confi
                      \x20       antivirus-cli import-db [--trust <confiance>] <base> <liste> <liste.sig>\n\
                      \x20       antivirus-cli gen-key <id> <clé-privée> <clé-publique>\n\
                      \x20       antivirus-cli sign-list <clé-privée> <liste> <liste.sig>\n\
+                     options (analyze, scan) : --rules <règles> (signature dans <règles>.sig, clé via --trust)\n\
                      codes de sortie : 0 rien détecté, 1 menace, 2 erreur, 3 analyse incomplète, 4 suspect";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -108,6 +109,37 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Cli> {
     }
 }
 
+/// Extrait `--rules <chemin>` des arguments (n'importe où). `None` : option en double ou sans valeur.
+fn take_option(args: Vec<OsString>, name: &str) -> Option<(Option<PathBuf>, Vec<OsString>)> {
+    let mut rest = Vec::new();
+    let mut value = None;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == name {
+            if value.is_some() {
+                return None;
+            }
+            value = Some(PathBuf::from(it.next()?));
+        } else {
+            rest.push(arg);
+        }
+    }
+    Some((value, rest))
+}
+
+/// Règles signées (--rules) : jamais de règle non vérifiée.
+fn load_rules(rules: Option<PathBuf>, trust: Option<&Path>) -> Result<Option<RuleSet>, String> {
+    let Some(path) = rules else { return Ok(None) };
+    warn_if_exposed(&path, "fichier de règles");
+    let mut signature = path.clone().into_os_string();
+    signature.push(".sig");
+    let verifier = build_verifier(trust).map_err(|e| e.to_string())?;
+    let set =
+        load_signed_rules(&path, Path::new(&signature), &*verifier).map_err(|e| e.to_string())?;
+    tracing::info!(fichier = %path.display(), regles = set.len(), "règles authentifiées");
+    Ok(Some(set))
+}
+
 fn main() -> ExitCode {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -116,13 +148,19 @@ fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let Some(cli) = parse_args(std::env::args_os().skip(1)) else {
+    let parsed = take_option(std::env::args_os().skip(1).collect(), "--rules")
+        .and_then(|(rules, rest)| parse_args(rest).map(|cli| (rules, cli)));
+    let Some((rules, cli)) = parsed else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
     match cli {
-        Cli::Analyze { db, trust, path } => analyze(db, trust, path),
-        Cli::Scan { db, trust, root } => scan(db, trust, root),
+        Cli::Analyze { db, trust, path } => analyze(db, trust, rules, path),
+        Cli::Scan { db, trust, root } => scan(db, trust, rules, root),
+        _ if rules.is_some() => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
         Cli::ImportDb {
             trust,
             database,
@@ -177,12 +215,21 @@ fn repository(
     Ok(opened.repository)
 }
 
-fn analyze(db: Option<PathBuf>, trust: Option<PathBuf>, path: PathBuf) -> ExitCode {
+fn analyze(
+    db: Option<PathBuf>,
+    trust: Option<PathBuf>,
+    rules: Option<PathBuf>,
+    path: PathBuf,
+) -> ExitCode {
+    let loaded = match load_rules(rules, trust.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
     let signatures = match repository(db, trust) {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    match analyzer_with(signatures).execute(AnalyzeFileCommand { path }) {
+    match analyzer_with_rules(signatures, loaded).execute(AnalyzeFileCommand { path }) {
         Ok(analysis) => {
             println!("{}", render(&analysis));
             ExitCode::from(analyze_exit_status(&analysis.verdict))
@@ -191,13 +238,22 @@ fn analyze(db: Option<PathBuf>, trust: Option<PathBuf>, path: PathBuf) -> ExitCo
     }
 }
 
-fn scan(db: Option<PathBuf>, trust: Option<PathBuf>, root: PathBuf) -> ExitCode {
+fn scan(
+    db: Option<PathBuf>,
+    trust: Option<PathBuf>,
+    rules: Option<PathBuf>,
+    root: PathBuf,
+) -> ExitCode {
+    let loaded = match load_rules(rules, trust.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return fail(e),
+    };
     let signatures = match repository(db, trust) {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
     let publisher = CliPublisher::default();
-    let scanner = scanner_with(signatures, publisher.clone());
+    let scanner = scanner_with_rules(signatures, loaded, publisher.clone());
     match scanner.execute(ScanDirectoryCommand {
         scan_id: new_scan_id(),
         root,
@@ -385,6 +441,10 @@ fn render(a: &FileAnalysis) -> String {
              pu être faite. Un fichier corrompu n'est pas une preuve de malveillance, mais cela \
              ne garantit pas non plus qu'il soit sûr"
         )),
+        ContentAnalysis::RulesIncomplete => text.push_str(
+            "\nAvertissement : recherche par règles incomplète (budget épuisé) ; certaines règles \
+             n'ont pas été évaluées sur ce fichier, ce qui ne garantit pas qu'il soit sûr",
+        ),
     }
     text
 }
@@ -455,16 +515,16 @@ fn render_scan(report: &ScanReport, threats: &[Threat]) -> String {
         ));
     }
     lines.push(bilan);
-    if !report.coverage.is_complete() {
-        let (skipped, unreadable) = (report.coverage.content_skipped, report.coverage.unparseable);
-        let deep = c
-            .analyzed
-            .saturating_sub(skipped)
-            .saturating_sub(unreadable);
+
+    let cov = report.coverage;
+    if !cov.is_complete() {
+        let partial = cov.content_skipped + cov.unparseable + cov.rules_incomplete;
+        let deep = c.analyzed.saturating_sub(partial);
         lines.push(format!(
             "Couverture : {deep} fichier(s) examiné(s) en profondeur sur {} analysé(s) ; \
-             {skipped} trop gros (empreintes seules), {unreadable} exécutable(s) illisible(s)",
-            c.analyzed
+             {} trop gros (empreintes seules), {} exécutable(s) illisible(s), \
+             {} avec règles incomplètes (budget épuisé)",
+            c.analyzed, cov.content_skipped, cov.unparseable, cov.rules_incomplete
         ));
     }
     lines.join("\n")
@@ -829,6 +889,7 @@ mod tests {
             coverage: antivirus_core::application::use_cases::ScanCoverage {
                 content_skipped: skipped,
                 unparseable,
+                rules_incomplete: 0,
             },
             ..report(10, 0, 0)
         }
@@ -853,5 +914,29 @@ mod tests {
         assert!(text.contains("MENACE : /a"));
         assert!(text.contains("Couverture"));
         assert!(!text.to_lowercase().contains("sain"));
+    }
+
+    #[test]
+    fn the_rules_option_is_extracted_wherever_it_appears() {
+        let args = |v: &[&str]| v.iter().map(|s| OsString::from(*s)).collect::<Vec<_>>();
+        let (rules, rest) = take_option(args(&["scan", "--rules", "/r", "/d"]), "--rules").unwrap();
+        assert_eq!(rules, Some(p("/r")));
+        assert_eq!(rest, args(&["scan", "/d"]));
+        let (none, rest) = take_option(args(&["scan", "/d"]), "--rules").unwrap();
+        assert_eq!((none, rest), (None, args(&["scan", "/d"])));
+        assert!(take_option(args(&["scan", "--rules"]), "--rules").is_none());
+        assert!(take_option(args(&["--rules", "a", "--rules", "b"]), "--rules").is_none());
+    }
+
+    #[test]
+    fn incomplete_rules_are_reported_without_a_verdict_or_a_safety_claim() {
+        let incomplete = FileAnalysis {
+            content_analysis: ContentAnalysis::RulesIncomplete,
+            ..analysis(DetectionVerdict::NotDetected)
+        };
+        let text = render(&incomplete);
+        assert!(text.contains("recherche par règles incomplète"));
+        assert!(!text.contains("SUSPECT") && !text.contains("MENACE"));
+        assert_eq!(analyze_exit_status(&incomplete.verdict), 0);
     }
 }
