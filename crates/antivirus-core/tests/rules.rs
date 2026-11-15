@@ -9,7 +9,7 @@ use common::Fixture;
 const RULES: &str = r#"rule Evil { meta: score = 80 strings: $a = "EVIL-MARKER" condition: $a }"#;
 
 fn load(f: &Fixture, text: &str) -> RuleSet {
-    let (list, sig) = f.write_signed_list("rules", text);
+    let (list, sig) = f.write_signed_rules("rules", text);
     load_signed_rules(&list, &sig, &*f.verifier()).unwrap()
 }
 
@@ -43,7 +43,7 @@ fn a_file_without_the_marker_is_not_detected() {
 #[test]
 fn modified_rules_are_refused() {
     let f = Fixture::create();
-    let (list, sig) = f.write_signed_list("rules", RULES);
+    let (list, sig) = f.write_signed_rules("rules", RULES);
     std::fs::write(&list, RULES.replace("80", "1")).unwrap();
     assert!(load_signed_rules(&list, &sig, &*f.verifier()).is_err());
 }
@@ -51,7 +51,7 @@ fn modified_rules_are_refused() {
 #[test]
 fn rules_without_a_signature_file_are_refused() {
     let f = Fixture::create();
-    let (list, sig) = f.write_signed_list("rules", RULES);
+    let (list, sig) = f.write_signed_rules("rules", RULES);
     std::fs::remove_file(&sig).unwrap();
     assert!(load_signed_rules(&list, &sig, &*f.verifier()).is_err());
 }
@@ -59,7 +59,7 @@ fn rules_without_a_signature_file_are_refused() {
 #[test]
 fn rules_signed_by_an_untrusted_key_are_refused() {
     let (signer, other) = (Fixture::with_id("key-a"), Fixture::with_id("key-b"));
-    let (list, sig) = signer.write_signed_list("rules", RULES);
+    let (list, sig) = signer.write_signed_rules("rules", RULES);
     assert!(load_signed_rules(&list, &sig, &*other.verifier()).is_err());
 }
 

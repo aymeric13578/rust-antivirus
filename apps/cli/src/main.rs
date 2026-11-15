@@ -12,15 +12,16 @@ use antivirus_core::application::ports::{EventPublisher, SignatureRepository};
 use antivirus_core::application::use_cases::{ContentAnalysis, FileAnalysis, ScanReport};
 use antivirus_core::{
     ImportReport, RuleSet, analyzer_with_rules, build_verifier, builtin_repository,
-    generate_key_pair, import_signature_file, load_signed_rules, new_scan_id,
-    open_signature_database, scanner_with_rules, sign_list_file, write_exposure,
+    generate_key_pair, import_signature_file, load_signed_rules_with_state, new_scan_id,
+    open_signature_database, scanner_with_rules, sign_list_file, sign_rules_file, write_exposure,
 };
 
 const USAGE: &str = "usage : antivirus-cli analyze [--db <base>] [--trust <confiance>] <fichier>\n\
                      \x20       antivirus-cli scan [--db <base>] [--trust <confiance>] <dossier>\n\
                      \x20       antivirus-cli import-db [--trust <confiance>] <base> <liste> <liste.sig>\n\
                      \x20       antivirus-cli gen-key <id> <clé-privée> <clé-publique>\n\
-                     \x20       antivirus-cli sign-list <clé-privée> <liste> <liste.sig>\n\
+                     \x20       antivirus-cli sign-list <clé-privée> <liste> <liste.sig> <version>\n\
+                     \x20       antivirus-cli sign-rules <clé-privée> <règles> <règles.sig> <version>\n\
                      options (analyze, scan) : --rules <règles> (signature dans <règles>.sig, clé via --trust)\n\
                      codes de sortie : 0 rien détecté, 1 menace, 2 erreur, 3 analyse incomplète, 4 suspect";
 
@@ -51,7 +52,23 @@ enum Cli {
         private: PathBuf,
         list: PathBuf,
         signature: PathBuf,
+        version: u64,
     },
+    SignRules {
+        private: PathBuf,
+        rules: PathBuf,
+        signature: PathBuf,
+        version: u64,
+    },
+}
+
+/// Version de signature : entier décimal >= 1.
+fn parse_version(arg: &Path) -> Option<u64> {
+    let text = arg.to_str()?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok().filter(|v| *v >= 1)
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Cli> {
@@ -71,17 +88,18 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Cli> {
                 return None;
             }
             trust = Some(PathBuf::from(args.next()?));
-        } else if positionals.len() < 3 {
+        } else if positionals.len() < 4 {
             positionals.push(PathBuf::from(arg));
         } else {
             return None;
         }
     }
+    let no_options = db.is_none() && trust.is_none();
     let mut p = positionals.into_iter();
-    match (command.to_str()?, p.next(), p.next(), p.next()) {
-        ("analyze", Some(path), None, None) => Some(Cli::Analyze { db, trust, path }),
-        ("scan", Some(root), None, None) => Some(Cli::Scan { db, trust, root }),
-        ("import-db", Some(database), Some(list), Some(signature)) if db.is_none() => {
+    match (command.to_str()?, p.next(), p.next(), p.next(), p.next()) {
+        ("analyze", Some(path), None, None, None) => Some(Cli::Analyze { db, trust, path }),
+        ("scan", Some(root), None, None, None) => Some(Cli::Scan { db, trust, root }),
+        ("import-db", Some(database), Some(list), Some(signature), None) if db.is_none() => {
             Some(Cli::ImportDb {
                 trust,
                 database,
@@ -89,20 +107,29 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Option<Cli> {
                 signature,
             })
         }
-        ("gen-key", Some(id), Some(private), Some(public)) if db.is_none() && trust.is_none() => {
+        ("gen-key", Some(id), Some(private), Some(public), None) if no_options => {
             Some(Cli::GenKey {
                 key_id: id.to_str()?.to_owned(),
                 private,
                 public,
             })
         }
-        ("sign-list", Some(private), Some(list), Some(signature))
-            if db.is_none() && trust.is_none() =>
-        {
+        ("sign-list", Some(private), Some(list), Some(signature), Some(version)) if no_options => {
             Some(Cli::SignList {
                 private,
                 list,
                 signature,
+                version: parse_version(&version)?,
+            })
+        }
+        ("sign-rules", Some(private), Some(rules), Some(signature), Some(version))
+            if no_options =>
+        {
+            Some(Cli::SignRules {
+                private,
+                rules,
+                signature,
+                version: parse_version(&version)?,
             })
         }
         _ => None,
@@ -133,9 +160,12 @@ fn load_rules(rules: Option<PathBuf>, trust: Option<&Path>) -> Result<Option<Rul
     warn_if_exposed(&path, "fichier de règles");
     let mut signature = path.clone().into_os_string();
     signature.push(".sig");
+    let mut state = path.clone().into_os_string();
+    state.push(".state");
     let verifier = build_verifier(trust).map_err(|e| e.to_string())?;
     let set =
-        load_signed_rules(&path, Path::new(&signature), &*verifier).map_err(|e| e.to_string())?;
+        load_signed_rules_with_state(&path, Path::new(&signature), Path::new(&state), &*verifier)
+            .map_err(|e| e.to_string())?;
     tracing::info!(fichier = %path.display(), regles = set.len(), "règles authentifiées");
     Ok(Some(set))
 }
@@ -176,7 +206,14 @@ fn main() -> ExitCode {
             private,
             list,
             signature,
-        } => sign_list(&private, &list, &signature),
+            version,
+        } => sign_list(&private, &list, &signature, version),
+        Cli::SignRules {
+            private,
+            rules,
+            signature,
+            version,
+        } => sign_rules(&private, &rules, &signature, version),
     }
 }
 
@@ -302,11 +339,24 @@ fn gen_key(key_id: &str, private: &Path, public: &Path) -> ExitCode {
     }
 }
 
-fn sign_list(private: &Path, list: &Path, signature: &Path) -> ExitCode {
-    match sign_list_file(private, list, signature) {
+fn sign_list(private: &Path, list: &Path, signature: &Path, version: u64) -> ExitCode {
+    match sign_list_file(private, list, signature, version) {
         Ok(key_id) => {
             println!(
-                "Liste signée avec la clé « {key_id} » : {}",
+                "Liste signée (version {version}) avec la clé « {key_id} » : {}",
+                signature.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn sign_rules(private: &Path, rules: &Path, signature: &Path, version: u64) -> ExitCode {
+    match sign_rules_file(private, rules, signature, version) {
+        Ok(key_id) => {
+            println!(
+                "Règles signées (version {version}) avec la clé « {key_id} » : {}",
                 signature.display()
             );
             ExitCode::SUCCESS
@@ -820,20 +870,52 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(&["sign-list", "/k", "/l.txt", "/l.sig"]),
+            parse(&["sign-list", "/k", "/l.txt", "/l.sig", "3"]),
             Some(Cli::SignList {
                 private: p("/k"),
                 list: p("/l.txt"),
-                signature: p("/l.sig")
+                signature: p("/l.sig"),
+                version: 3
+            })
+        );
+        assert_eq!(
+            parse(&["sign-rules", "/k", "/r.txt", "/r.sig", "12"]),
+            Some(Cli::SignRules {
+                private: p("/k"),
+                rules: p("/r.txt"),
+                signature: p("/r.sig"),
+                version: 12
             })
         );
     }
 
     #[test]
-    fn key_commands_take_no_options() {
+    fn key_commands_take_no_options_and_exact_arguments() {
         assert_eq!(parse(&["gen-key", "--trust", "/t", "id", "/k", "/p"]), None);
-        assert_eq!(parse(&["sign-list", "--db", "/d", "/k", "/l", "/s"]), None);
+        assert_eq!(
+            parse(&["sign-list", "--db", "/d", "/k", "/l", "/s", "1"]),
+            None
+        );
         assert_eq!(parse(&["gen-key", "id", "/k"]), None);
+        assert_eq!(parse(&["gen-key", "id", "/k", "/p", "/x"]), None);
+        assert_eq!(parse(&["sign-list", "/k", "/l", "/s"]), None);
+        assert_eq!(parse(&["import-db", "/a", "/b", "/c", "/d"]), None);
+    }
+
+    #[test]
+    fn signature_versions_must_be_positive_decimal_integers() {
+        for version in ["0", "-1", "+1", "abc", "1.5", "", "99999999999999999999999"] {
+            assert_eq!(
+                parse(&["sign-list", "/k", "/l", "/s", version]),
+                None,
+                "{version:?}"
+            );
+            assert_eq!(
+                parse(&["sign-rules", "/k", "/r", "/s", version]),
+                None,
+                "{version:?}"
+            );
+        }
     }
 
     #[test]

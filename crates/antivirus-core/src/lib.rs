@@ -8,8 +8,10 @@ pub use antivirus_infrastructure::{
 
 mod rules;
 mod signing;
-pub use rules::{RulesError, load_signed_rules};
-pub use signing::{KeyToolError, build_verifier, generate_key_pair, sign_list_file};
+pub use rules::{RulesError, load_signed_rules, load_signed_rules_with_state};
+pub use signing::{
+    KeyToolError, build_verifier, generate_key_pair, sign_list_file, sign_rules_file,
+};
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -35,6 +35,8 @@ pub fn parse_private_key(text: &str) -> Result<Ed25519Signer, VerificationError>
 
 #[cfg(test)]
 mod tests {
+    use antivirus_application::ports::SignatureDomain;
+
     use super::*;
 
     #[test]
@@ -49,7 +51,10 @@ mod tests {
     fn parsed_key_signs_like_the_original() {
         let original = Ed25519Signer::from_seed("k1", [5; 32]).unwrap();
         let parsed = parse_private_key(&render_private_key("k1", &[5; 32])).unwrap();
-        assert_eq!(parsed.sign(b"x"), original.sign(b"x"));
+        assert_eq!(
+            parsed.sign(SignatureDomain::SignatureList, 1, b"x"),
+            original.sign(SignatureDomain::SignatureList, 1, b"x")
+        );
     }
 
     #[test]

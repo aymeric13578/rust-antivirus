@@ -44,6 +44,8 @@ pub fn parse_trust_file(text: &str) -> Result<Vec<TrustedKey>, VerificationError
 mod tests {
     use antivirus_application::ports::ContentVerifier;
 
+    use antivirus_application::ports::SignatureDomain;
+
     use super::*;
     use crate::ed25519::{Ed25519Signer, Ed25519Verifier};
 
@@ -62,8 +64,24 @@ mod tests {
         let keys = parse_trust_file(&text).unwrap();
         assert_eq!(keys.len(), 2);
         let verifier = Ed25519Verifier::new(keys).unwrap();
-        assert!(verifier.verify(b"x", a.sign(b"x").as_bytes()).is_ok());
-        assert!(verifier.verify(b"x", b.sign(b"x").as_bytes()).is_ok());
+        assert!(
+            verifier
+                .verify(
+                    SignatureDomain::SignatureList,
+                    b"x",
+                    a.sign(SignatureDomain::SignatureList, 1, b"x").as_bytes()
+                )
+                .is_ok()
+        );
+        assert!(
+            verifier
+                .verify(
+                    SignatureDomain::SignatureList,
+                    b"x",
+                    b.sign(SignatureDomain::SignatureList, 1, b"x").as_bytes()
+                )
+                .is_ok()
+        );
     }
 
     #[test]

@@ -4,17 +4,17 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use antivirus_application::error::SignatureRepositoryError;
-use antivirus_application::ports::{ContentVerifier, SignatureRepository};
+use antivirus_application::ports::{ContentVerifier, SignatureDomain, SignatureRepository};
 use antivirus_domain::detection::ThreatScore;
 use antivirus_domain::file::FileHash;
 use antivirus_domain::signature::Signature;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use super::database_permissions::create_private_if_missing;
 use crate::import::{ImportReport, parse_signature_list};
 
-/// Version du schéma (`PRAGMA user_version`, voir ADR-016). Doit égaler le PRAGMA de SCHEMA.
-const SCHEMA_VERSION: i32 = 2;
+/// Version du schéma (`PRAGMA user_version`, voir ADR-032). Doit égaler le PRAGMA de SCHEMA.
+const SCHEMA_VERSION: i32 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS signatures (
@@ -25,11 +25,12 @@ CREATE TABLE IF NOT EXISTS signatures (
     PRIMARY KEY (algorithm, digest)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS list_meta (
-    id   INTEGER PRIMARY KEY CHECK (id = 1),
-    list BLOB NOT NULL,
-    sig  BLOB NOT NULL
+    id      INTEGER PRIMARY KEY CHECK (id = 1),
+    list    BLOB    NOT NULL,
+    sig     BLOB    NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1)
 );
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 ";
 
 const MISMATCH: &str = "le contenu de la base ne correspond pas à la liste signée";
@@ -107,9 +108,9 @@ fn check_importable(conn: &Connection) -> Result<(), SignatureRepositoryError> {
             "fichier SQLite existant qui n'est pas une base de signatures",
         )),
         SCHEMA_VERSION => Ok(()),
-        1 => Err(unavailable(
-            "base non signée (schéma 1) : créez une nouvelle base avec import-db",
-        )),
+        1 | 2 => Err(unavailable(format!(
+            "base d'un ancien schéma ({version}) : créez une nouvelle base avec import-db"
+        ))),
         other => Err(unavailable(format!(
             "version de schéma {other}, attendue {SCHEMA_VERSION}"
         ))),
@@ -123,8 +124,8 @@ pub struct SqliteSignatureRepository {
 }
 
 impl SqliteSignatureRepository {
-    /// Ouvre une base, vérifie la signature de la liste stockée et que la table
-    /// correspond exactement à cette liste. Sinon : `Unavailable` ou `Untrusted`.
+    /// Ouvre une base, vérifie la signature de la liste stockée (domaine et version compris) et
+    /// que la table correspond exactement à cette liste. Sinon : `Unavailable` ou `Untrusted`.
     pub fn open(
         path: &Path,
         verifier: &dyn ContentVerifier,
@@ -142,19 +143,32 @@ impl SqliteSignatureRepository {
             )));
         }
 
-        let stored: Option<(Vec<u8>, Vec<u8>)> = conn
-            .query_row("SELECT list, sig FROM list_meta WHERE id = 1", [], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })
+        let stored: Option<(Vec<u8>, Vec<u8>, i64)> = conn
+            .query_row(
+                "SELECT list, sig, version FROM list_meta WHERE id = 1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
             .optional()
             .map_err(unavailable)?;
-        let Some((list, signature)) = stored else {
+        let Some((list, signature, stored_version)) = stored else {
             return Err(untrusted("signature de la liste absente de la base"));
         };
 
         let verified = verifier
-            .verify(&list, &signature)
+            .verify(SignatureDomain::SignatureList, &list, &signature)
             .map_err(|e| untrusted(format!("signature invalide : {e}")))?;
+        if i64::try_from(verified.version).ok() != Some(stored_version) {
+            return Err(untrusted(
+                "version enregistrée incohérente avec la signature",
+            ));
+        }
         let parsed = parse_signature_list(&list[..]).map_err(unavailable)?;
         verify_table(&conn, &expected_rows(&parsed.signatures))?;
 
@@ -169,8 +183,9 @@ impl SqliteSignatureRepository {
         &self.signed_by
     }
 
-    /// Remplace le contenu de la base par une liste SIGNÉE. La signature est vérifiée
-    /// AVANT toute écriture : si elle échoue, la base n'est ni créée ni modifiée.
+    /// Remplace le contenu de la base par une liste SIGNÉE. La signature est vérifiée AVANT toute
+    /// écriture ; une version strictement inférieure à celle déjà installée est refusée
+    /// (retour en arrière, voir ADR-032).
     pub fn import_signed(
         path: &Path,
         list: &[u8],
@@ -178,8 +193,10 @@ impl SqliteSignatureRepository {
         verifier: &dyn ContentVerifier,
     ) -> Result<ImportReport, SignatureRepositoryError> {
         let verified = verifier
-            .verify(list, signature_file)
+            .verify(SignatureDomain::SignatureList, list, signature_file)
             .map_err(|e| untrusted(format!("signature refusée : {e}")))?;
+        let version =
+            i64::try_from(verified.version).map_err(|_| untrusted("version hors limites"))?;
         let parsed = parse_signature_list(list).map_err(unavailable)?;
         if parsed.signatures.is_empty() {
             return Err(unavailable("la liste ne contient aucune signature valide"));
@@ -189,8 +206,24 @@ impl SqliteSignatureRepository {
         let mut conn = Connection::open(path).map_err(unavailable)?;
         check_importable(&conn)?;
 
-        let tx = conn.transaction().map_err(unavailable)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(unavailable)?;
         tx.execute_batch(SCHEMA).map_err(unavailable)?;
+        let previous: Option<i64> = tx
+            .query_row("SELECT version FROM list_meta WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(unavailable)?;
+        if let Some(old) = previous
+            && version < old
+        {
+            return Err(untrusted(format!(
+                "version {version} inférieure à la version installée {old} : retour en arrière refusé"
+            )));
+        }
+
         tx.execute("DELETE FROM signatures", [])
             .map_err(unavailable)?;
         {
@@ -212,8 +245,8 @@ impl SqliteSignatureRepository {
             }
         }
         tx.execute(
-            "INSERT OR REPLACE INTO list_meta (id, list, sig) VALUES (1, ?1, ?2)",
-            params![list, signature_file],
+            "INSERT OR REPLACE INTO list_meta (id, list, sig, version) VALUES (1, ?1, ?2, ?3)",
+            params![list, signature_file, version],
         )
         .map_err(unavailable)?;
         let stored: i64 = tx
@@ -368,7 +401,7 @@ mod tests {
 
     #[test]
     fn other_schema_versions_are_refused_on_open() {
-        for version in [1, 3] {
+        for version in [1, 2, 4] {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("v.db");
             tamper(
@@ -453,5 +486,44 @@ mod tests {
             conn.execute("UPDATE signatures SET score = 500", [])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn an_older_version_cannot_replace_a_newer_one() {
+        use crate::test_support::import_text_v;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sig.db");
+        import_text_v(&db, &line(2), 5).unwrap();
+        assert!(is_untrusted(import_text_v(&db, &line(1), 4)));
+        assert!(open(&db).unwrap().find_by_hash(&hash(2)).unwrap().is_some());
+        assert_eq!(open(&db).unwrap().find_by_hash(&hash(1)), Ok(None));
+    }
+
+    #[test]
+    fn the_same_or_a_newer_version_is_accepted() {
+        use crate::test_support::import_text_v;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sig.db");
+        import_text_v(&db, &line(1), 5).unwrap();
+        import_text_v(&db, &line(2), 5).unwrap();
+        import_text_v(&db, &line(3), 6).unwrap();
+        assert!(open(&db).unwrap().find_by_hash(&hash(3)).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_tampered_version_column_makes_the_database_untrusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sig.db");
+        import_text(&db, &line(1)).unwrap();
+        tamper(&db, "UPDATE list_meta SET version = 99");
+        assert!(is_untrusted(open(&db)));
+    }
+
+    #[test]
+    fn a_schema_2_database_is_refused_on_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v2.db");
+        tamper(&db, "CREATE TABLE signatures (x); PRAGMA user_version = 2;");
+        assert!(is_unavailable(import_text(&db, &line(1))));
     }
 }

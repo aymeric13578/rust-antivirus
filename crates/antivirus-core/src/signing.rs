@@ -1,10 +1,10 @@
-//! Outils de clés et de signature, et construction du TrustStore (voir ADR-015, ADR-016).
+//! Outils de clés et de signature, et construction du TrustStore (voir ADR-015, ADR-032).
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 
-use antivirus_application::ports::{ContentVerifier, SecureRandom};
+use antivirus_application::ports::{ContentVerifier, SecureRandom, SignatureDomain};
 use antivirus_infrastructure::MAX_INPUT_BYTES;
 use antivirus_platform::current_platform;
 use antivirus_security::{
@@ -56,7 +56,7 @@ fn read_text(path: &Path, limit: u64) -> Result<String, KeyToolError> {
 }
 
 /// Crée un fichier qui ne doit pas exister (O_EXCL : jamais d'écrasement, ni via un lien).
-fn write_new(path: &Path, data: &[u8], mode: u32) -> Result<(), KeyToolError> {
+pub(crate) fn write_new(path: &Path, data: &[u8], mode: u32) -> Result<(), KeyToolError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -125,14 +125,54 @@ pub fn generate_key_pair(
     )
 }
 
-/// Signe une liste et écrit le `.sig` (jamais d'écrasement). Rend l'identifiant de la clé.
+fn sign_file(
+    domain: SignatureDomain,
+    private_path: &Path,
+    content_path: &Path,
+    signature_path: &Path,
+    version: u64,
+) -> Result<String, KeyToolError> {
+    if version == 0 {
+        return Err(fail("la version doit être >= 1"));
+    }
+    let signer = parse_private_key(&read_text(private_path, MAX_KEY_FILE_BYTES)?).map_err(fail)?;
+    let content = read_limited(content_path, MAX_INPUT_BYTES)?;
+    write_new(
+        signature_path,
+        signer.sign(domain, version, &content).as_bytes(),
+        0o644,
+    )?;
+    Ok(signer.key_id().to_string())
+}
+
+/// Signe une liste de signatures (jamais d'écrasement). Rend l'identifiant de la clé.
 pub fn sign_list_file(
     private_path: &Path,
     list_path: &Path,
     signature_path: &Path,
+    version: u64,
 ) -> Result<String, KeyToolError> {
-    let signer = parse_private_key(&read_text(private_path, MAX_KEY_FILE_BYTES)?).map_err(fail)?;
-    let list = read_limited(list_path, MAX_INPUT_BYTES)?;
-    write_new(signature_path, signer.sign(&list).as_bytes(), 0o644)?;
-    Ok(signer.key_id().to_string())
+    sign_file(
+        SignatureDomain::SignatureList,
+        private_path,
+        list_path,
+        signature_path,
+        version,
+    )
+}
+
+/// Signe un fichier de règles (domaine distinct de celui des listes).
+pub fn sign_rules_file(
+    private_path: &Path,
+    rules_path: &Path,
+    signature_path: &Path,
+    version: u64,
+) -> Result<String, KeyToolError> {
+    sign_file(
+        SignatureDomain::RuleSet,
+        private_path,
+        rules_path,
+        signature_path,
+        version,
+    )
 }

@@ -66,7 +66,7 @@ mod tests {
     fn write_pair(dir: &Path, text: &str) -> (PathBuf, PathBuf) {
         let (list, sig) = (dir.join("list.txt"), dir.join("list.sig"));
         std::fs::write(&list, text).unwrap();
-        std::fs::write(&sig, SumVerifier::sign(text.as_bytes())).unwrap();
+        std::fs::write(&sig, SumVerifier::sign(1, text.as_bytes())).unwrap();
         (list, sig)
     }
 

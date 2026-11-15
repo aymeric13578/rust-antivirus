@@ -1,9 +1,27 @@
 use std::fmt;
 
-/// Résultat d'une vérification réussie : l'identité de la clé qui a signé.
+/// À quoi sert le contenu signé. Fait partie du message signé : une signature d'un domaine
+/// n'est jamais valide pour un autre (voir ADR-032).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignatureDomain {
+    SignatureList,
+    RuleSet,
+}
+
+impl SignatureDomain {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SignatureList => "signature-list",
+            Self::RuleSet => "rules",
+        }
+    }
+}
+
+/// Résultat d'une vérification réussie : la clé qui a signé et la version signée.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSignature {
     pub key_id: String,
+    pub version: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,7 +30,7 @@ pub enum VerificationError {
     Malformed(String),
     UnsupportedAlgorithm(String),
     UnknownKey(String),
-    /// La signature ne correspond pas au contenu (contenu ou signature altéré).
+    /// La signature ne correspond pas au contenu, à la version ou au domaine.
     InvalidSignature,
 }
 
@@ -31,11 +49,12 @@ impl fmt::Display for VerificationError {
 
 impl std::error::Error for VerificationError {}
 
-/// Port : vérifie qu'un contenu a été signé par une clé de confiance.
+/// Port : vérifie qu'un contenu a été signé, pour ce domaine, par une clé de confiance.
 /// `signature_file` est le contenu brut du fichier `.sig`.
 pub trait ContentVerifier: Send + Sync {
     fn verify(
         &self,
+        domain: SignatureDomain,
         content: &[u8],
         signature_file: &[u8],
     ) -> Result<VerifiedSignature, VerificationError>;

@@ -11,7 +11,9 @@ mod platform_factory;
 mod secure_random;
 mod signature_repository;
 
-pub use content_verifier::{ContentVerifier, VerificationError, VerifiedSignature};
+pub use content_verifier::{
+    ContentVerifier, SignatureDomain, VerificationError, VerifiedSignature,
+};
 pub use detection_strategy::{
     DetectionAssessment, DetectionNote, DetectionStrategy, DetectionSubject,
 };

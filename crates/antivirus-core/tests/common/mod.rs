@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use antivirus_core::application::ports::ContentVerifier;
 use antivirus_core::{
     ImportError, ImportReport, build_verifier, generate_key_pair, import_signature_file,
-    sign_list_file,
+    sign_list_file, sign_rules_file,
 };
 
 pub const EICAR: &str = concat!(
@@ -42,12 +42,38 @@ impl Fixture {
         build_verifier(Some(self.trust.as_path())).unwrap()
     }
 
-    pub fn write_signed_list(&self, name: &str, text: &str) -> (PathBuf, PathBuf) {
-        let list = self.dir.path().join(format!("{name}.txt"));
+    fn write_signed(
+        &self,
+        name: &str,
+        text: &str,
+        version: u64,
+        rules: bool,
+    ) -> (PathBuf, PathBuf) {
+        let file = self.dir.path().join(format!("{name}.txt"));
         let sig = self.dir.path().join(format!("{name}.sig"));
-        std::fs::write(&list, text).unwrap();
-        sign_list_file(&self.private, &list, &sig).unwrap();
-        (list, sig)
+        std::fs::write(&file, text).unwrap();
+        if rules {
+            sign_rules_file(&self.private, &file, &sig, version).unwrap();
+        } else {
+            sign_list_file(&self.private, &file, &sig, version).unwrap();
+        }
+        (file, sig)
+    }
+
+    pub fn write_signed_list(&self, name: &str, text: &str) -> (PathBuf, PathBuf) {
+        self.write_signed(name, text, 1, false)
+    }
+
+    pub fn write_signed_list_v(&self, name: &str, text: &str, version: u64) -> (PathBuf, PathBuf) {
+        self.write_signed(name, text, version, false)
+    }
+
+    pub fn write_signed_rules(&self, name: &str, text: &str) -> (PathBuf, PathBuf) {
+        self.write_signed(name, text, 1, true)
+    }
+
+    pub fn write_signed_rules_v(&self, name: &str, text: &str, version: u64) -> (PathBuf, PathBuf) {
+        self.write_signed(name, text, version, true)
     }
 
     pub fn import(&self, db: &Path, list: &Path, sig: &Path) -> Result<ImportReport, ImportError> {

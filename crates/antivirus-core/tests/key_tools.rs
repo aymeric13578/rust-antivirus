@@ -1,7 +1,8 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use antivirus_core::{build_verifier, generate_key_pair, sign_list_file};
+use antivirus_core::application::ports::SignatureDomain;
+use antivirus_core::{build_verifier, generate_key_pair, sign_list_file, sign_rules_file};
 
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -37,24 +38,64 @@ fn two_generated_keys_are_different() {
 }
 
 #[test]
-fn public_file_works_as_a_trust_file_for_signed_lists() {
+fn public_file_works_as_a_trust_file_and_the_version_is_reported() {
     let dir = tempfile::tempdir().unwrap();
     let (private, public) = (dir.path().join("p.key"), dir.path().join("p.pub"));
     let (list, sig) = (dir.path().join("l.txt"), dir.path().join("l.sig"));
     generate_key_pair("k1", &private, &public).unwrap();
     std::fs::write(&list, b"contenu").unwrap();
 
-    assert_eq!(sign_list_file(&private, &list, &sig).unwrap(), "k1");
+    assert_eq!(sign_list_file(&private, &list, &sig, 3).unwrap(), "k1");
     let verifier = build_verifier(Some(public.as_path())).unwrap();
+    let sig_bytes = std::fs::read(&sig).unwrap();
     let verified = verifier
-        .verify(b"contenu", &std::fs::read(&sig).unwrap())
+        .verify(SignatureDomain::SignatureList, b"contenu", &sig_bytes)
         .unwrap();
-    assert_eq!(verified.key_id, "k1");
+    assert_eq!((verified.key_id.as_str(), verified.version), ("k1", 3));
     assert!(
         verifier
-            .verify(b"contenu.", &std::fs::read(&sig).unwrap())
+            .verify(SignatureDomain::SignatureList, b"contenu.", &sig_bytes)
             .is_err()
     );
+    assert!(
+        verifier
+            .verify(SignatureDomain::RuleSet, b"contenu", &sig_bytes)
+            .is_err()
+    );
+}
+
+#[test]
+fn rules_and_lists_are_signed_in_different_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let (private, public) = (dir.path().join("p.key"), dir.path().join("p.pub"));
+    let (file, sig) = (dir.path().join("f.txt"), dir.path().join("f.sig"));
+    generate_key_pair("k1", &private, &public).unwrap();
+    std::fs::write(&file, b"contenu").unwrap();
+    sign_rules_file(&private, &file, &sig, 1).unwrap();
+
+    let verifier = build_verifier(Some(public.as_path())).unwrap();
+    let sig_bytes = std::fs::read(&sig).unwrap();
+    assert!(
+        verifier
+            .verify(SignatureDomain::RuleSet, b"contenu", &sig_bytes)
+            .is_ok()
+    );
+    assert!(
+        verifier
+            .verify(SignatureDomain::SignatureList, b"contenu", &sig_bytes)
+            .is_err()
+    );
+}
+
+#[test]
+fn version_zero_is_refused_and_creates_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (private, public) = (dir.path().join("p.key"), dir.path().join("p.pub"));
+    let (list, sig) = (dir.path().join("l.txt"), dir.path().join("l.sig"));
+    generate_key_pair("k1", &private, &public).unwrap();
+    std::fs::write(&list, b"x").unwrap();
+    assert!(sign_list_file(&private, &list, &sig, 0).is_err());
+    assert!(!sig.exists());
 }
 
 #[test]
@@ -74,7 +115,7 @@ fn signature_file_is_never_overwritten() {
     std::fs::write(&list, b"x").unwrap();
     std::fs::write(&sig, b"existant").unwrap();
 
-    assert!(sign_list_file(&private, &list, &sig).is_err());
+    assert!(sign_list_file(&private, &list, &sig, 1).is_err());
     assert_eq!(std::fs::read(&sig).unwrap(), b"existant");
 }
 
@@ -84,7 +125,7 @@ fn garbage_private_key_is_rejected() {
     let (private, list) = (dir.path().join("p.key"), dir.path().join("l.txt"));
     std::fs::write(&private, "pas une clé").unwrap();
     std::fs::write(&list, b"x").unwrap();
-    assert!(sign_list_file(&private, &list, &dir.path().join("l.sig")).is_err());
+    assert!(sign_list_file(&private, &list, &dir.path().join("l.sig"), 1).is_err());
 }
 
 // Valide tant qu'AUCUNE clé n'est embarquée : à adapter le jour où la clé de production l'est.
