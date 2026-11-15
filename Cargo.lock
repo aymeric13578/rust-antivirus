@@ -45,6 +45,7 @@ name = "antivirus-desktop"
 version = "0.1.0"
 dependencies = [
  "antivirus-core",
+ "tempfile",
 ]
 
 [[package]]

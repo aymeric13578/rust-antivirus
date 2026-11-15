@@ -9,3 +9,6 @@ workspace = true
 
 [dependencies]
 antivirus-core.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
