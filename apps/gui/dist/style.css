@@ -1,0 +1,6 @@
+body { font-family: sans-serif; background: #1e1e2e; color: #fff; margin: 0; }
+main { padding: 24px; }
+#headline { font-size: 1.2em; }
+#coverage { color: #f9e2af; }
+li.malicious { color: #f38ba8; }
+li.suspicious { color: #f9e2af; }

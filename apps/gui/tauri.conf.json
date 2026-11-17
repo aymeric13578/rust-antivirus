@@ -1,0 +1,12 @@
+{
+  "productName": "Antivirus",
+  "version": "0.1.0",
+  "identifier": "dev.antivirus.gui",
+  "build": { "frontendDist": "./dist" },
+  "app": {
+    "withGlobalTauri": true,
+    "withGlobalTauri": true,
+    "windows": [{ "title": "Antivirus", "width": 900, "height": 640 }],
+    "security": { "csp": "default-src 'self'" }
+  }
+}

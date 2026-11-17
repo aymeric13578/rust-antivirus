@@ -1,4 +1,4 @@
-use antivirus_core::application::domain::detection::Severity;
+pub use antivirus_core::application::domain::detection::Severity;
 use antivirus_core::application::domain::scanning::ScanEvent;
 use antivirus_core::application::use_cases::{ScanCoverage, ScanReport};
 
