@@ -17,7 +17,9 @@ function render(view) {
   $("headline").textContent = view.headline;
   const pill = $("phase");
   pill.textContent = PHASES[view.phase] || "";
-  pill.className = "pill phase-" + view.phase;
+  const incomplete = view.failed > 0 || (view.coverage !== null &&
+    (view.coverage.skipped + view.coverage.unparseable + view.coverage.rules_incomplete) > 0);
+  pill.className = "pill phase-" + (view.phase === "finished" && incomplete ? "partial" : view.phase);
   $("progress").className = "progress " + view.phase;
 
   $("root").hidden = view.root === null;
