@@ -1,5 +1,5 @@
 //! Représentation de l'état pour la page : texte déjà assaini côté Rust (ADR-034).
-use antivirus_desktop::state::{AppState, Finding, Severity};
+use antivirus_desktop::state::{AppState, Finding, Phase, Severity};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FindingView {
@@ -11,6 +11,7 @@ pub struct FindingView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateView {
+    pub running: bool,
     pub headline: String,
     pub coverage: Option<String>,
     pub findings: Vec<FindingView>,
@@ -31,6 +32,7 @@ fn finding(f: &Finding) -> FindingView {
 impl StateView {
     pub fn from_state(state: &AppState) -> Self {
         Self {
+            running: state.phase == Phase::Running,
             headline: state.headline(),
             coverage: state.coverage_line(),
             findings: state.findings.iter().map(finding).collect(),
@@ -57,7 +59,8 @@ impl StateView {
             .as_deref()
             .map_or("null".to_string(), json_string);
         format!(
-            "{{\"headline\":{},\"coverage\":{},\"findings\":[{}]}}",
+            "{{\"running\":{},\"headline\":{},\"coverage\":{},\"findings\":[{}]}}",
+            self.running,
             json_string(&self.headline),
             coverage,
             findings.join(",")
@@ -104,7 +107,7 @@ mod tests {
         assert!(view.headline.contains("EICAR"));
         assert!(view.findings.is_empty() && view.coverage.is_none());
         let json = view.to_json();
-        assert!(json.starts_with("{\"headline\":\"Aucun scan lanc"));
+        assert!(json.starts_with("{\"running\":false,\"headline\":\"Aucun scan lanc"));
         assert!(json.contains("\"coverage\":null") && json.ends_with("\"findings\":[]}"));
     }
 

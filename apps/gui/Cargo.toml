@@ -15,4 +15,7 @@ tauri = "2"
 antivirus-desktop = { path = "../desktop" }
 
 # Workspace propre : la GUI (WebKitGTK) n'entre pas dans check.sh ni dans la vérification ARM64.
+[dev-dependencies]
+tempfile = "3"
+
 [workspace]

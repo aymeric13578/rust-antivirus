@@ -8,6 +8,11 @@
 <body>
 <main>
   <h1>Antivirus</h1>
+  <form id="scan-form">
+    <input id="path" type="text" size="50" placeholder="/chemin/du/dossier" autocomplete="off">
+    <button id="go" type="submit">Analyser</button>
+  </form>
+  <p id="error" hidden></p>
   <p id="headline"></p>
   <p id="coverage" hidden></p>
   <ul id="findings"></ul>
