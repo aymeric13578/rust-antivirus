@@ -4,5 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../apps/gui"
 cargo fmt -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test 2>&1 | tee /tmp/gui-test.log | grep -E "FAILED|panicked|^error" && exit 1
-echo "gui : $(awk '/^test result/ {s+=$4} END {print s+0}' /tmp/gui-test.log) tests"
+LOG="$(mktemp)"
+trap 'rm -f "$LOG"' EXIT
+cargo test >"$LOG" 2>&1 || { cat "$LOG"; echo "ECHEC : tests de la GUI"; exit 1; }
+echo "gui : $(awk '/^test result/ {s+=$4} END {print s+0}' "$LOG") tests"

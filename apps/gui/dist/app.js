@@ -1,4 +1,4 @@
-// Toutes les données sont insérées avec textContent : jamais innerHTML.
+// Toutes les données sont insérées avec textContent uniquement (ADR-034).
 const invoke = () => window.__TAURI__.core.invoke;
 
 function render(view) {
