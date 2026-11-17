@@ -2,21 +2,75 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Antivirus</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<main>
-  <h1>Antivirus</h1>
-  <form id="scan-form">
-    <input id="path" type="text" size="50" placeholder="/chemin/du/dossier" autocomplete="off">
-    <button id="go" type="submit">Analyser</button>
-  </form>
-  <p id="error" hidden></p>
-  <p id="headline"></p>
-  <p id="coverage" hidden></p>
-  <ul id="findings"></ul>
-</main>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand"><span class="logo">A</span><span class="brand-name">Antivirus</span></div>
+    <form id="scan-form" class="scan-form">
+      <input id="path" type="text" placeholder="/chemin/du/dossier" autocomplete="off" aria-label="Dossier à analyser">
+      <button id="go" type="submit" class="primary">Analyser</button>
+    </form>
+    <p id="error" class="error" hidden></p>
+    <nav class="nav">
+      <p class="nav-title">Tableau de bord</p>
+      <p class="nav-item active">Analyse</p>
+    </nav>
+    <p class="sidebar-note">Une absence de détection ne garantit pas qu'un fichier soit sûr.</p>
+  </aside>
+
+  <main class="content">
+    <section class="card wide">
+      <header><h2>Analyse</h2><span id="phase" class="pill phase-idle">En attente</span></header>
+      <p id="headline" class="headline"></p>
+      <p id="root" class="muted" hidden></p>
+      <div id="progress" class="progress"><div class="bar"></div></div>
+      <p class="muted"><span id="analyzed">0</span> fichier(s) analysé(s)</p>
+    </section>
+
+    <section class="card">
+      <header><h2>Détections</h2></header>
+      <div class="counters">
+        <div><span id="malicious" class="big malicious">0</span><span class="label">menace(s)</span></div>
+        <div><span id="suspicious" class="big suspicious">0</span><span class="label">suspect(s)</span></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <header><h2>Couverture</h2></header>
+      <dl class="rows">
+        <dt>Non analysés</dt><dd id="cov-failed">0</dd>
+        <dt>Trop gros (empreintes seules)</dt><dd id="cov-skipped">-</dd>
+        <dt>Exécutables illisibles</dt><dd id="cov-unparseable">-</dd>
+        <dt>Règles incomplètes</dt><dd id="cov-rules">-</dd>
+      </dl>
+    </section>
+
+    <section class="card">
+      <header><h2>Signatures</h2></header>
+      <p class="big-text">Signature de test EICAR</p>
+      <p class="muted">Intégrée au programme. Aucune base signée n'est chargée par cette interface.</p>
+    </section>
+
+    <section class="card">
+      <header><h2>Moteur</h2></header>
+      <dl class="rows">
+        <dt>Version</dt><dd id="engine-version">-</dd>
+        <dt>Système</dt><dd id="engine-os">-</dd>
+        <dt>Architecture</dt><dd id="engine-arch">-</dd>
+      </dl>
+    </section>
+
+    <section class="card wide">
+      <header><h2>Résultats</h2></header>
+      <p id="no-findings" class="muted" hidden>Aucune détection dans ce scan.</p>
+      <ul id="findings" class="findings"></ul>
+    </section>
+  </main>
+</div>
 <script src="app.js"></script>
 </body>
 </html>
