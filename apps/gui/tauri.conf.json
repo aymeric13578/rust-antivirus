@@ -6,7 +6,7 @@
   "app": {
     "withGlobalTauri": true,
     "withGlobalTauri": true,
-    "windows": [{ "title": "Antivirus", "width": 900, "height": 640 }],
+    "windows": [{ "title": "Antivirus", "width": 1200, "height": 760 }],
     "security": { "csp": "default-src 'self'" }
   }
 }

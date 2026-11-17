@@ -16,7 +16,7 @@ body {
   color: var(--ink);
   background: linear-gradient(135deg, #f6d3e2 0%, #dccfe9 45%, #dfeadf 100%);
 }
-.layout { display: grid; grid-template-columns: 280px 1fr; min-height: 100vh; }
+.layout { display: grid; grid-template-columns: 260px 1fr; min-height: 100vh; }
 
 .sidebar {
   padding: 24px 20px;
@@ -108,7 +108,7 @@ button.primary:disabled { opacity: 0.5; cursor: progress; }
 .finding-name { font-weight: 700; }
 .finding-path { color: var(--muted); }
 
-@media (max-width: 900px) {
+@media (max-width: 640px) {
   .layout { grid-template-columns: 1fr; }
   .content { grid-template-columns: 1fr; }
 }
