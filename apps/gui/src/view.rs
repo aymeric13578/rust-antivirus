@@ -207,20 +207,27 @@ mod tests {
     #[test]
     fn no_page_text_claims_protection_or_safety() {
         // ADR-006 : une absence de détection ne prouve jamais qu'un fichier est sûr.
+        let words = [
+            "protected",
+            "protégé",
+            "secure",
+            "sécurisé",
+            "safe",
+            "tout va bien",
+        ];
         for file in ["index.html", "app.js", "style.css"] {
             let text = dist(file).to_lowercase();
-            for forbidden in [
-                "protected",
-                "protégé",
-                "secure",
-                "sécurisé",
-                "safe",
-                "100 %",
-                "100%",
-                "tout va bien",
-            ] {
+            for forbidden in words {
                 assert!(!text.contains(forbidden), "{file} contient {forbidden:?}");
             }
+        }
+        // « 100 % » n'a de sens que dans le texte affiché, pas dans le CSS (width: 100%).
+        for file in ["index.html", "app.js"] {
+            let text = dist(file);
+            assert!(
+                !text.contains("100 %") && !text.contains("100%"),
+                "{file} contient 100 %"
+            );
         }
         assert!(dist("index.html").contains("ne garantit pas"));
     }
