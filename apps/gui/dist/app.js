@@ -19,7 +19,11 @@ function render(view) {
   pill.textContent = PHASES[view.phase] || "";
   const incomplete = view.failed > 0 || (view.coverage !== null &&
     (view.coverage.skipped + view.coverage.unparseable + view.coverage.rules_incomplete) > 0);
-  pill.className = "pill phase-" + (view.phase === "finished" && incomplete ? "partial" : view.phase);
+  let shown = view.phase;
+  if (view.phase === "finished") {
+    shown = view.malicious > 0 ? "threat" : incomplete ? "partial" : "finished";
+  }
+  pill.className = "pill phase-" + shown;
   $("progress").className = "progress " + view.phase;
 
   $("root").hidden = view.root === null;

@@ -117,3 +117,4 @@ button.primary:disabled { opacity: 0.5; cursor: progress; }
 .engine { margin-top: 8px; padding: 14px; border-radius: 16px; background: rgba(255, 255, 255, 0.5); }
 .engine .nav-title { margin-top: 0; }
 .pill.phase-partial { background: #e3e1ee; color: var(--muted); }
+.pill.phase-threat { background: #f6d0d7; color: var(--danger); }
