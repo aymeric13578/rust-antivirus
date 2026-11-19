@@ -60,6 +60,7 @@ function render(view) {
     list.appendChild(li);
   }
   $("no-findings").hidden = !(view.phase === "finished" && view.findings.length === 0);
+  $("sources").textContent = view.sources;
   $("go").disabled = view.running;
 }
 
@@ -82,7 +83,12 @@ window.addEventListener("DOMContentLoaded", () => {
     event.preventDefault();
     showError(null);
     try {
-      await invoke()("start_scan", { path: $("path").value });
+      await invoke()("start_scan", {
+        path: $("path").value,
+        db: $("db").value,
+        trust: $("trust").value,
+        rules: $("rules").value,
+      });
     } catch (e) {
       showError(String(e));
     }

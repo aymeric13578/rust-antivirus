@@ -12,6 +12,9 @@
     <div class="brand"><span class="logo">A</span><span class="brand-name">Antivirus</span></div>
     <form id="scan-form" class="scan-form">
       <input id="path" type="text" placeholder="/chemin/du/dossier" autocomplete="off" aria-label="Dossier à analyser">
+      <input id="db" type="text" placeholder="Base signée (optionnel)" autocomplete="off" aria-label="Base de signatures">
+      <input id="trust" type="text" placeholder="Clé de confiance (si base ou règles)" autocomplete="off" aria-label="Fichier de confiance">
+      <input id="rules" type="text" placeholder="Règles signées (optionnel)" autocomplete="off" aria-label="Fichier de règles">
       <button id="go" type="submit" class="primary">Analyser</button>
     </form>
     <p id="error" class="error" hidden></p>
@@ -59,8 +62,8 @@
 
     <section class="card">
       <header><h2>Signatures</h2></header>
-      <p class="big-text">Signature de test EICAR</p>
-      <p class="muted">Intégrée au programme. Aucune base signée n'est chargée par cette interface.</p>
+      <p class="big-text">Sources de détection</p>
+      <p id="sources" class="muted"></p>
     </section>
 
 
